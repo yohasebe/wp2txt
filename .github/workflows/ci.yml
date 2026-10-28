@@ -25,10 +25,14 @@ jobs:
       matrix:
         ruby: ['3.1', '3.2', '3.3']
         include:
+          # ruby-builder ships no 3.1 for ubuntu-26.04 (3.1 is past end of
+          # life), so the oldest supported version stays on the older image
+          - ruby: '3.1'
+            os: ubuntu-24.04
           - ruby: 'head'
             experimental: true
 
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.os || 'ubuntu-latest' }}
     name: Ruby ${{ matrix.ruby }}
     continue-on-error: ${{ matrix.experimental || false }}
 
