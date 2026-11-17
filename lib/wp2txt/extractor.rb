@@ -162,14 +162,16 @@ module Wp2txt
 
       # Find the index of the highest needed stream
       max_idx = all_offsets.index(max_offset_needed)
-      if max_idx.nil? || max_idx >= all_offsets.size - 1
-        # Need full file for last stream
-        return manager.download_multistream(force: force)
-      end
+      return manager.download_multistream(force: force) if max_idx.nil?
+
+      # The index may have stopped at the stream holding the last target; it
+      # then knows where that stream ends without listing the next one
+      end_offset = all_offsets[max_idx + 1] || (index.early_terminated? ? index.stream_end_offset : nil)
+      # No end means the last stream of the dump: the whole file is needed
+      return manager.download_multistream(force: force) unless end_offset
 
       # Request partial download (DumpManager handles caching logic)
-      stream_count = max_idx + 1
-      manager.download_multistream(max_streams: stream_count, force: force)
+      manager.download_multistream(max_streams: max_idx + 1, end_offset: end_offset, force: force)
     end
 
     # Show download estimate before confirmation

@@ -8,6 +8,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 Entries were rewritten in August 2026 to describe what changed for people using
 wp2txt, rather than how it was implemented. The changes themselves are unaltered.
 
+## [2.4.1] - 2026-11-18
+
+- **`--articles` no longer downloads the whole dump**: when every requested title was found, it fetched the entire dump (about 25 GB for English) even for a single article. It now fetches the dump only from its start up to the stream holding the last requested article. A full dump already in the cache is still used as before
+
 ## [2.4.0] - 2026-10-02
 
 - **Readings and link text are no longer dropped from Japanese articles**: template expansion, on by default, removed `{{読み仮名}}`, ruby templates, and `{{仮リンク}}` before they could be rendered, so a lead like "'''{{読み仮名|言語|げんご}}'''は…" came out as "は…" and names linked through 仮リンク vanished from running text (one in six Japanese articles uses 仮リンク). Re-extract if you rely on these articles

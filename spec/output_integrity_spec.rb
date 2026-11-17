@@ -7,6 +7,7 @@ require "tmpdir"
 require "parallel"
 require_relative "support/multistream_fixture"
 require "wp2txt/multistream"
+require "wp2txt/extractor"
 require "wp2txt/output_writer"
 require "wp2txt/stream_processor"
 
@@ -141,6 +142,48 @@ RSpec.describe "output integrity" do
       reader = Wp2txt::MultistreamReader.new(dump, index)
       stub_const("Wp2txt::MultistreamReader::MAX_TAIL_STREAM_BYTES", 0)
       expect { reader.extract_article("Film A") }.to raise_error(Wp2txt::Error, /cannot locate the end/)
+    end
+
+    describe "downloading" do
+      let(:extractor) { Object.new.extend(Wp2txt::Extractor) }
+      let(:manager) { instance_double(Wp2txt::DumpManager) }
+
+      def stream_starts(index_path)
+        File.readlines(index_path).map { |line| line.split(":").first.to_i }.uniq
+      end
+
+      def download_for(index_path, title, **index_opts)
+        index = Wp2txt::MultistreamIndex.new(index_path, use_cache: false, show_progress: false, **index_opts)
+        extractor.send(:download_partial_streams, manager, index, [index.find_by_title(title)[:offset]])
+      end
+
+      it "fetches the dump only up to the end of that stream" do
+        _dump, index_path = create_fixture(@dir)
+        expect(manager).to receive(:download_multistream)
+          .with(max_streams: 1, end_offset: stream_starts(index_path)[1], force: false)
+        download_for(index_path, "Film A", target_titles: ["Film A"])
+      end
+
+      it "fetches the same range when the whole index was read" do
+        _dump, index_path = create_fixture(@dir)
+        expect(manager).to receive(:download_multistream)
+          .with(max_streams: 1, end_offset: stream_starts(index_path)[1], force: false)
+        download_for(index_path, "Film A")
+      end
+
+      it "fetches the whole dump only when the article is in its last stream" do
+        _dump, index_path = create_fixture(@dir)
+        expect(manager).to receive(:download_multistream).with(force: false)
+        download_for(index_path, "Category:Films", target_titles: ["Category:Films"])
+      end
+
+      it "requests that byte range without reading the index again" do
+        manager = Wp2txt::DumpManager.new(:test, cache_dir: @dir)
+        expect(manager).not_to receive(:download_index)
+        expect(manager).to receive(:download_file_range)
+          .with(manager.send(:multistream_url), manager.cached_partial_multistream_path(1), 0, 999)
+        manager.download_multistream(max_streams: 1, end_offset: 1000)
+      end
     end
   end
 end

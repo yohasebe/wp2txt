@@ -500,7 +500,9 @@ module Wp2txt
     # Download multistream dump file
     # @param force [Boolean] Force re-download even if cached
     # @param max_streams [Integer, nil] If set, only download first N streams (partial download)
-    def download_multistream(force: false, max_streams: nil)
+    # @param end_offset [Integer, nil] Where stream N ends, when the caller already knows it
+    #   (saves reading the whole index again)
+    def download_multistream(force: false, max_streams: nil, end_offset: nil)
       # For partial downloads, first check if full dump exists (most efficient)
       if max_streams && !force
         full_path = cached_multistream_path
@@ -528,7 +530,11 @@ module Wp2txt
 
       url = multistream_url
 
-      if max_streams
+      if max_streams && end_offset
+        puts "Downloading first #{max_streams} streams (#{format_size(end_offset)}): #{url}"
+        $stdout.flush
+        download_file_range(url, dump_path, 0, end_offset - 1)
+      elsif max_streams
         # Partial download: need index first to know byte range
         index_path = download_index
         index = MultistreamIndex.new(index_path, cache_dir: @cache_dir)
