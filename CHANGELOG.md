@@ -8,7 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 Entries were rewritten in August 2026 to describe what changed for people using
 wp2txt, rather than how it was implemented. The changes themselves are unaltered.
 
-## [2.4.1] - 2026-11-18
+## [Unreleased]
 
 - **`--articles` no longer downloads the whole dump**: when every requested title was found, it fetched the entire dump (about 25 GB for English) even for a single article. It now fetches the dump only from its start up to the stream holding the last requested article. A full dump already in the cache is still used as before
 
