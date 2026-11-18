@@ -7,7 +7,14 @@ require "uri"
 require "openssl"
 require "parallel"
 require "set"
+require "digest"
+require "securerandom"
+require "time"
 require_relative "constants"
+require_relative "bz2_stream"
+require_relative "dump_snapshot"
+require_relative "stream_store"
+require_relative "site_info"
 require_relative "index_cache"
 require_relative "category_cache"
 
@@ -171,62 +178,41 @@ module Wp2txt
     def load_index
       return unless File.exist?(@index_path)
 
-      # Handle both .bz2 and plain text index files
-      if @index_path.end_with?(".bz2")
-        require "open3"
-        IO.popen(["bzcat", @index_path], "r") do |io|
-          parse_index_stream(io)
-        end
-      else
-        File.open(@index_path, "r") do |io|
-          parse_index_stream(io)
-        end
-      end
-    end
-
-    def next_stream_offset_after(io, offset)
-      io.each_line do |line|
-        next_offset = line.split(":", 2).first.to_i
-        return next_offset if next_offset > offset
-      end
-      nil
-    end
-
-    def parse_index_stream(io)
       count = 0
-      io.each_line do |line|
-        line = line.strip
-        next if line.empty?
+      # Offset of the stream holding the last target, once every target is found:
+      # the scan reads on only to learn where that stream ends
+      last_stream = nil
+      Wp2txt.each_index_line(@index_path) do |offset, page_id, title|
+        if last_stream
+          next if offset == last_stream
 
-        parts = line.split(":", 3)
-        next if parts.size < 3
-
-        offset = parts[0].to_i
-        page_id = parts[1].to_i
-        title = parts[2]
-
-        entry = { offset: offset, page_id: page_id, title: title }
-        @entries_by_title[title] = entry
-        @entries_by_id[page_id] = entry
-
-        if @stream_offsets.empty? || @stream_offsets.last != offset
-          @stream_offsets << offset
+          @stream_end_offset = offset
+          break
         end
 
-        # Early termination: check if we found all target titles
-        if @target_titles
-          @found_targets << title if @target_titles.include?(title)
+        @stream_offsets << offset if @stream_offsets.empty? || @stream_offsets.last != offset
+        # A targeted scan keeps only the targets: the full index of a large
+        # wiki would take gigabytes of memory
+        if @target_titles.nil? || @target_titles.include?(title)
+          entry = { offset: offset, page_id: page_id, title: title }
+          @entries_by_title[title] = entry
+          @entries_by_id[page_id] = entry
+        end
+
+        if @target_titles&.include?(title)
+          @found_targets << title
           if @found_targets.size == @target_titles.size
             @early_terminated = true
-            @stream_end_offset = next_stream_offset_after(io, offset)
-            print "\r  Found all #{@target_titles.size} target articles" if @show_progress
-            puts if @show_progress
-            break
+            last_stream = offset
+            if @show_progress
+              print "\r  Found all #{@target_titles.size} target articles"
+              puts
+            end
           end
         end
 
         count += 1
-        if @show_progress && count % INDEX_PROGRESS_THRESHOLD == 0
+        if @show_progress && (count % INDEX_PROGRESS_THRESHOLD).zero?
           print "\r  Parsed #{count / 1_000_000.0}M entries..."
           $stdout.flush
         end
@@ -240,6 +226,8 @@ module Wp2txt
     # A single multistream bz2 stream holds about 100 pages; anything this large
     # past the last known offset is several streams, not one.
     MAX_TAIL_STREAM_BYTES = 64 * 1024 * 1024
+    # Ranges each process reads per batch when reading in parallel
+    RANGES_PER_PROCESS = 8
 
     attr_reader :multistream_path, :index
 
@@ -250,6 +238,10 @@ module Wp2txt
     # @param cache_dir [String, nil] Directory for SQLite cache (only used if index_or_path is a path)
     def initialize(multistream_path, index_or_path, use_cache: true, cache_dir: nil)
       @multistream_path = multistream_path
+      # Opened once: if the path is later given another file (a newer version
+      # of the same date), this reader still reads the one it was given.
+      # Forked readers share the descriptor; pread leaves its position alone.
+      @dump_file = File.open(multistream_path, "rb") if multistream_path.is_a?(String) && File.file?(multistream_path)
 
       # Accept an existing index (or any object with the same lookup interface,
       # e.g. a lazy SQLite-backed one) or a path to create one
@@ -261,98 +253,82 @@ module Wp2txt
     end
 
     # Extract a single article by title
+    # @return [Hash, nil] the page, or nil when the title is not indexed or
+    #   its range holds no page of that title
+    # @raise [StreamError] when the range cannot be read in full
     def extract_article(title)
       entry = @index.find_by_title(title)
       return nil unless entry
 
-      stream_content = read_stream_at(entry[:offset])
-      extract_page_from_xml(stream_content, title)
+      pages_at(entry[:offset]).find { |page| page[:title] == title }
     end
 
     # Extract multiple articles (sequential)
     def extract_articles(titles)
-      # Group by stream offset for efficiency
       grouped = titles.group_by { |t| @index.stream_offset_for(t) }
+      grouped.delete(nil)
 
-      results = {}
-      grouped.each do |offset, titles_in_stream|
-        next unless offset
-
-        stream_content = read_stream_at(offset)
-        titles_in_stream.each do |title|
-          page = extract_page_from_xml(stream_content, title)
-          results[title] = page if page
-        end
+      grouped.each_with_object({}) do |(offset, titles_in_stream), results|
+        results.merge!(pages_by_title(offset, titles_in_stream))
       end
-      results
     end
 
     # Extract multiple articles in parallel (by stream)
     # @param titles [Array<String>] Article titles to extract
     # @param num_processes [Integer] Number of parallel processes (default: 4)
-    # @param progress_callback [Proc, nil] Optional callback for progress updates
     # @return [Hash] Map of title => page data
-    def extract_articles_parallel(titles, num_processes: 4, &progress_callback)
-      # Group titles by stream offset
+    # @raise [StreamError] when a range cannot be read in full
+    def extract_articles_parallel(titles, num_processes: 4)
       grouped = titles.group_by { |t| @index.stream_offset_for(t) }
       grouped.delete(nil) # Remove titles not found in index
 
-      # Process streams in parallel
       stream_results = Parallel.map(grouped.keys, in_processes: num_processes) do |offset|
-        titles_in_stream = grouped[offset]
-        stream_content = read_stream_at(offset)
-
-        stream_pages = {}
-        titles_in_stream.each do |title|
-          page = extract_page_from_xml(stream_content, title)
-          stream_pages[title] = page if page
-        end
-
-        stream_pages
+        pages_by_title(offset, grouped[offset])
       end
-
-      # Merge results from all streams
-      results = {}
-      stream_results.each do |stream_pages|
-        results.merge!(stream_pages)
-      end
-
-      results
+      stream_results.reduce({}, :merge)
     end
 
-    # Iterate through articles in parallel, yielding each page
-    # Groups articles by stream and processes streams in parallel
-    # @param entries [Array<Hash>] Array of index entries with :title and :offset
-    # @param num_processes [Integer] Number of parallel processes
-    # @yield [Hash] Page data for each article
-    def each_article_parallel(entries, num_processes: 4)
-      return enum_for(:each_article_parallel, entries, num_processes: num_processes) unless block_given?
+    # Read the pages for index entries and report on every entry: yields
+    # [entry, page, error]. The page is nil when its range was read in full but
+    # holds no such page; error ({reason:, message:}) says why a range could not
+    # be read, and then applies to every entry in it. Results come range by
+    # range (in batches when reading in parallel), so the pages of all the
+    # entries are never held at once.
+    # @param entries [Array<Hash>] index entries with :title and :offset
+    # @param num_processes [Integer] parallel processes (1 = in this process)
+    # @param before_fork [Proc, nil] called before each batch is forked, e.g. to
+    #   flush output the forked processes must not inherit
+    def each_entry_result(entries, num_processes: 1, before_fork: nil, &block)
+      return enum_for(:each_entry_result, entries, num_processes: num_processes, before_fork: before_fork) unless block
 
-      # Group by stream offset
       grouped = entries.group_by { |e| e[:offset] }
-
-      # Process streams in parallel, collecting all pages
-      all_pages = Parallel.flat_map(grouped.keys, in_processes: num_processes) do |offset|
-        entries_in_stream = grouped[offset]
-        stream_content = read_stream_at(offset)
-
-        pages = []
-        entries_in_stream.each do |entry|
-          page = extract_page_from_xml(stream_content, entry[:title])
-          pages << page if page
-        end
-
-        pages
+      read_range = lambda do |offset|
+        pages = pages_by_title(offset, grouped[offset].map { |e| e[:title] })
+        grouped[offset].map { |e| [e, pages[e[:title]], nil] }
+      rescue StreamError => e
+        error = { reason: e.reason, message: e.message }
+        grouped[offset].map { |entry| [entry, nil, error] }
       end
 
-      # Yield each page (sequential, as yielding must happen in main process)
-      all_pages.each { |page| yield page }
+      if num_processes > 1 && grouped.size > 1
+        grouped.keys.each_slice(num_processes * RANGES_PER_PROCESS) do |batch|
+          before_fork&.call
+          Parallel.flat_map(batch, in_processes: num_processes, &read_range).each { |result| block.call(*result) }
+        end
+      else
+        grouped.each_key { |offset| read_range.call(offset).each { |result| block.call(*result) } }
+      end
+    end
+
+    # Close the dump file the reader keeps open
+    def close
+      @dump_file&.close
+      @dump_file = nil
     end
 
     # Iterate through all articles in a stream
     def each_article_in_stream(offset, &block)
-      stream_content = read_stream_at(offset)
-      extract_all_pages_from_xml(stream_content, &block)
+      pages_at(offset).each(&block)
     end
 
     # Iterate through first N streams
@@ -362,32 +338,80 @@ module Wp2txt
       end
     end
 
+    # The dump header (XML declaration, <mediawiki> and <siteinfo>) and the
+    # closing </mediawiki> sit in streams of their own, but the header may
+    # share a stream with the first pages, and the last index range runs to
+    # the end of the file, so it holds the closing tag as well.
+    HEADER_REGEX = %r{\A\s*(?:<\?xml[^>]*\?>\s*)?<mediawiki\b[^>]*>(?:\s*<siteinfo\b.*?</siteinfo>)?}m
+    FOOTER_REGEX = %r{</mediawiki>\s*\z}
+
+    # Parse the pages of one index range. Nothing is repaired: a page cut
+    # short is an error, not a shorter page.
+    # @raise [StreamError] when the pages are not well-formed XML
+    # @param last [Boolean] whether this is the last range of the dump
+    def self.parse_pages(xml, offset: nil, last: false)
+      require "nokogiri"
+
+      body = xml.scrub("\uFFFD").sub(HEADER_REGEX, "")
+      body = body.sub(FOOTER_REGEX, "") if last
+      doc = Nokogiri::XML("<pages>#{body}</pages>") { |config| config.strict.nonet.huge }
+      doc.root.xpath("page").map { |node| page_from_node(node) }
+    rescue Nokogiri::XML::SyntaxError => e
+      raise StreamError.new("malformed pages in the range at offset #{offset}: #{e.message}", offset: offset)
+    end
+
+    def self.page_from_node(node)
+      text_node = node.at_xpath("revision/text")
+      {
+        title: node.at_xpath("title")&.text,
+        id: node.at_xpath("id")&.text&.to_i,
+        ns: node.at_xpath("ns")&.text&.to_i,
+        revision_id: node.at_xpath("revision/id")&.text&.to_i,
+        redirect: node.at_xpath("redirect")&.[]("title"),
+        text: text_node&.text || "",
+        # A revision whose text was suppressed has <text deleted="deleted" />;
+        # an article that is really empty has a plain <text />
+        text_available: !text_node.nil? && text_node["deleted"].nil?
+      }
+    end
+
     private
 
-    def read_stream_at(offset)
-      # Read the bz2 stream starting at the given offset
-      # We need to find where this stream ends (next stream start or EOF)
+    def pages_at(offset)
       next_offset = find_next_offset(offset)
+      self.class.parse_pages(read_stream_at(offset, next_offset), offset: offset, last: next_offset.nil?)
+    end
 
-      File.open(@multistream_path, "rb") do |f|
-        f.seek(offset)
-
-        if next_offset
-          compressed_data = f.read(next_offset - offset)
-        else
-          # Last stream of the dump: the rest of the file is that one stream.
-          # A large remainder means the end was never recorded, and reading it
-          # in one call fails outright on some platforms (EINVAL on macOS).
-          remaining = File.size(@multistream_path) - offset
-          if remaining > MAX_TAIL_STREAM_BYTES
-            raise Wp2txt::Error, "cannot locate the end of the stream at offset #{offset} " \
-                                 "(#{remaining} bytes to end of file); the index may be incomplete"
-          end
-          compressed_data = f.read
-        end
-
-        decompress_bz2(compressed_data)
+    def pages_by_title(offset, titles)
+      wanted = titles.to_set
+      pages_at(offset).each_with_object({}) do |page, found|
+        found[page[:title]] = page if wanted.include?(page[:title])
       end
+    end
+
+    def read_stream_at(offset, next_offset)
+      compressed_data = if @multistream_path.respond_to?(:read_range)
+                          @multistream_path.read_range(offset, next_offset)
+                        else
+                          read_file_range(offset, next_offset)
+                        end
+      Wp2txt.decompress_bz2(compressed_data.to_s, offset: offset)
+    end
+
+    # Bytes of the range from offset up to the next stream start (or EOF)
+    def read_file_range(offset, next_offset)
+      file = @dump_file ||= File.open(@multistream_path, "rb")
+      return file.pread(next_offset - offset, offset) if next_offset
+
+      # Last stream of the dump: the rest of the file is that one stream.
+      # A large remainder means the end was never recorded, and reading it
+      # in one call fails outright on some platforms (EINVAL on macOS).
+      remaining = file.size - offset
+      if remaining > MAX_TAIL_STREAM_BYTES
+        raise Wp2txt::Error, "cannot locate the end of the stream at offset #{offset} " \
+                             "(#{remaining} bytes to end of file); the index may be incomplete"
+      end
+      remaining.positive? ? file.pread(remaining, offset) : ""
     end
 
     def find_next_offset(current_offset)
@@ -401,59 +425,41 @@ module Wp2txt
 
       @index.respond_to?(:stream_end_offset) ? @index.stream_end_offset : nil
     end
-
-    def decompress_bz2(data)
-      require "stringio"
-      require "open3"
-
-      stdout, status = Open3.capture2("bzcat", stdin_data: data)
-      stdout
-    end
-
-    def extract_page_from_xml(xml_content, title)
-      # Simple extraction - find the page with matching title
-      require "nokogiri"
-
-      doc = Nokogiri::XML("<root>#{xml_content}</root>")
-      doc.xpath("//page").each do |page_node|
-        page_title = page_node.at_xpath("title")&.text
-        if page_title == title
-          return {
-            title: page_title,
-            id: page_node.at_xpath("id")&.text&.to_i,
-            revision_id: page_node.at_xpath("revision/id")&.text&.to_i,
-            text: page_node.at_xpath(".//text")&.text || ""
-          }
-        end
-      end
-      nil
-    end
-
-    def extract_all_pages_from_xml(xml_content, &block)
-      require "nokogiri"
-
-      doc = Nokogiri::XML("<root>#{xml_content}</root>")
-      doc.xpath("//page").each do |page_node|
-        page = {
-          title: page_node.at_xpath("title")&.text,
-          id: page_node.at_xpath("id")&.text&.to_i,
-          revision_id: page_node.at_xpath("revision/id")&.text&.to_i,
-          text: page_node.at_xpath(".//text")&.text || ""
-        }
-        yield page if page[:title]
-      end
-    end
   end
 
   # Manages downloading and caching of dump files
   # Supports any Wikipedia language code (e.g., en, ja, de, fr, zh, ar, etc.)
   # Language metadata is stored in lib/wp2txt/data/language_metadata.json
+  #
+  # A manager works with one dump version (a DumpSnapshot), chosen once: the
+  # date asked for, else the newest finished version (checked over the network
+  # at most once every dump_expiry_days), else, offline, the newest one cached.
+  # Every file it fetches is checked against that version before it is kept.
   class DumpManager
     DUMP_BASE_URL = "https://dumps.wikimedia.org"
     DEFAULT_CACHE_DIR = File.expand_path("~/.wp2txt/cache")
 
     # Legacy constant for backward compatibility
     CACHE_DIR = "tmp/dump_cache"
+
+    # Newest dump dates looked at when searching for a finished version
+    MAX_DATES_TRIED = 3
+    # Attempts per fetch, the first one included, for transient failures only
+    FETCH_ATTEMPTS = 4
+    # Ranges fetched at the same time; the dump server answers more
+    # simultaneous connections from one client with 429 Too Many Requests
+    PARALLEL_FETCHES = 2
+    # Adjacent ranges are fetched together up to this many bytes per request
+    MAX_GROUP_BYTES = 64 * 1024 * 1024
+    # Files at least this large show download progress
+    PROGRESS_MIN_BYTES = 8 * 1024 * 1024
+
+    NETWORK_ERRORS = [Net::OpenTimeout, Net::ReadTimeout, SocketError, EOFError, IOError,
+                      Errno::ECONNRESET, Errno::ECONNREFUSED, Errno::EHOSTUNREACH, Errno::ENETUNREACH,
+                      Errno::ETIMEDOUT, OpenSSL::SSL::SSLError, Wp2txt::NetworkError].freeze
+
+    # A failure worth another attempt: a dropped connection, a short body, a 5xx
+    class TransientFetchError < Wp2txt::NetworkError; end
 
     attr_reader :lang, :cache_dir, :dump_expiry_days
 
@@ -464,10 +470,14 @@ module Wp2txt
       end
     end
 
-    def initialize(lang, cache_dir: nil, dump_expiry_days: nil)
+    # @param dump_date [String, nil] use this dump version (YYYYMMDD) instead of the newest
+    # @param update [Boolean] check for the newest version now, even within dump_expiry_days
+    def initialize(lang, cache_dir: nil, dump_expiry_days: nil, dump_date: nil, update: false)
       @lang = lang.to_sym
       @cache_dir = cache_dir || DEFAULT_CACHE_DIR
       @dump_expiry_days = dump_expiry_days || Wp2txt::DEFAULT_DUMP_EXPIRY_DAYS
+      @dump_date = dump_date&.to_s
+      @update = update
       FileUtils.mkdir_p(@cache_dir)
     end
 
@@ -476,380 +486,122 @@ module Wp2txt
       Wp2txt.format_file_size(bytes)
     end
 
-    # Get the latest dump date for a language
+    # The dump version this manager works with, fixed for its lifetime
+    # @return [DumpSnapshot]
+    def snapshot
+      @snapshot ||= select_snapshot
+    end
+
+    # Date of the dump version in use
     def latest_dump_date
-      @latest_dump_date ||= fetch_latest_dump_date
+      snapshot.date
     end
 
-    # Download multistream index file
+    # How the version in use was chosen, for messages: :requested, :recent, :checked, :offline
+    attr_reader :snapshot_origin
+
+    # Download multistream index file (or use the cached one once it checks out)
+    # @return [String] the version's pinned path of the index
     def download_index(force: false)
-      index_path = cached_index_path
-      if File.exist?(index_path) && !force
-        puts "Index already cached: #{File.basename(index_path)}"
-        $stdout.flush
-        return index_path
-      end
+      ensure_file(snapshot.index_file, cached_index_path, index_url, force: force, label: "index")
+    end
 
-      url = index_url
-      puts "Downloading index: #{url}"
+    # Download the whole multistream dump file (or use the cached one once it checks out)
+    # @return [String] the version's pinned path of the dump file
+    def download_multistream(force: false)
+      ensure_file(snapshot.dump_file, cached_multistream_path, multistream_url, force: force, label: "dump")
+    end
+
+    # Names of the cached index and dump files that are not this version's.
+    # A shared name passes only when it names the file pinned for the version
+    # (a file not yet pinned is checked, and pinned when it matches).
+    # @return [Array<String>]
+    def mismatched_cached_files
+      [[snapshot.index_file, cached_index_path], [snapshot.dump_file, cached_multistream_path]].reject do |info, path|
+        next false unless File.exist?(path)
+        next pinned_file?(info, path) if usable_pin?(info)
+
+        check_and_pin(info, path)
+      end.map { |_, path| File.basename(path) }
+    end
+
+    # Give the cache's shared names (used by --build-index and MCP) to the
+    # files pinned for this version, replacing names that held another
+    # version's files. Each name changes by one rename.
+    def align_cached_names!
+      [[snapshot.index_file, cached_index_path], [snapshot.dump_file, cached_multistream_path]].each do |info, path|
+        next unless usable_pin?(info)
+        next if pinned_file?(info, path)
+
+        link_atomically(pinned_path(info), path)
+      end
+    end
+
+    # The cached whole dump, when it is known to be this version's complete
+    # file. Checking an unrecorded one would mean hashing gigabytes, which
+    # costs more than fetching the few ranges a targeted extraction needs.
+    def verified_full_dump
+      usable_pin?(snapshot.dump_file) ? pinned_path(snapshot.dump_file) : nil
+    end
+
+    # Ranges of this version's dump kept on disk
+    def stream_store
+      StreamStore.new(File.join(snapshot.dir(@cache_dir), "streams"), total_size: snapshot.dump_file.size)
+    end
+
+    # Fetch index ranges that are not stored yet. A range that cannot be
+    # fetched is left out; reading it raises StreamUnavailableError.
+    # @param ranges [Array<Array(Integer, Integer)>] [offset, end_offset (exclusive)]
+    # @return [StreamStore]
+    def fetch_streams(ranges)
+      store = stream_store
+      missing = ranges.uniq.sort.reject { |s, e| store.have?(s, e) }
+      return store if missing.empty?
+
+      total = missing.sum { |s, e| e - s }
+      puts "Fetching #{missing.size} range(s) (#{format_size(total)}): #{multistream_url}"
       $stdout.flush
-      download_file(url, index_path)
-      index_path
-    end
-
-    # Download multistream dump file
-    # @param force [Boolean] Force re-download even if cached
-    # @param max_streams [Integer, nil] If set, only download first N streams (partial download)
-    # @param end_offset [Integer, nil] Where stream N ends, when the caller already knows it
-    #   (saves reading the whole index again)
-    def download_multistream(force: false, max_streams: nil, end_offset: nil)
-      # For partial downloads, first check if full dump exists (most efficient)
-      if max_streams && !force
-        full_path = cached_multistream_path
-        if File.exist?(full_path)
-          puts "Using cached full dump: #{File.basename(full_path)}"
-          $stdout.flush
-          return full_path
-        end
-
-        # Check if a larger partial download exists
-        existing_partial = find_suitable_partial_cache(max_streams)
-        if existing_partial
-          puts "Using cached partial: #{File.basename(existing_partial)}"
-          $stdout.flush
-          return existing_partial
-        end
-      end
-
-      dump_path = max_streams ? cached_partial_multistream_path(max_streams) : cached_multistream_path
-      if File.exist?(dump_path) && !force
-        puts "Multistream already cached: #{File.basename(dump_path)}"
-        $stdout.flush
-        return dump_path
-      end
-
-      url = multistream_url
-
-      if max_streams && end_offset
-        puts "Downloading first #{max_streams} streams (#{format_size(end_offset)}): #{url}"
-        $stdout.flush
-        download_file_range(url, dump_path, 0, end_offset - 1)
-      elsif max_streams
-        # Partial download: need index first to know byte range
-        index_path = download_index
-        index = MultistreamIndex.new(index_path, cache_dir: @cache_dir)
-
-        if index.stream_offsets.size >= max_streams
-          # Get byte range for first N streams
-          end_offset = index.stream_offsets[max_streams]
-          puts "Downloading first #{max_streams} streams (#{format_size(end_offset)}): #{url}"
-          $stdout.flush
-          download_file_range(url, dump_path, 0, end_offset - 1)
-        else
-          puts "Only #{index.stream_offsets.size} streams available, downloading all"
-          $stdout.flush
-          download_file(url, dump_path)
-        end
-      else
-        puts "Downloading multistream: #{url}"
-        $stdout.flush
-        download_file(url, dump_path)
-      end
-
-      dump_path
-    end
-
-    # Find a suitable cached partial download (same or larger than needed)
-    # @param min_streams [Integer] Minimum number of streams needed
-    # @return [String, nil] Path to suitable cached file, or nil
-    def find_suitable_partial_cache(min_streams)
-      pattern = File.join(@cache_dir, "#{@lang}wiki-#{latest_dump_date}-multistream-*streams.xml.bz2")
-      Dir.glob(pattern).each do |path|
-        if path =~ /multistream-(\d+)streams\.xml\.bz2$/
-          stream_count = $1.to_i
-          return path if stream_count >= min_streams
-        end
-      end
-      nil
-    end
-
-    # Find any existing partial dump (any date)
-    # @return [Hash, nil] Info about existing partial dump, or nil
-    def find_any_partial_cache
-      pattern = File.join(@cache_dir, "#{@lang}wiki-*-multistream-*streams.xml.bz2")
-      partials = []
-
-      Dir.glob(pattern).each do |path|
-        if path =~ /#{@lang}wiki-(\d{8})-multistream-(\d+)streams\.xml\.bz2$/
-          dump_date = $1
-          stream_count = $2.to_i
-          partials << {
-            path: path,
-            dump_date: dump_date,
-            stream_count: stream_count,
-            size: File.size(path),
-            mtime: File.mtime(path)
-          }
-        end
-      end
-
-      # Return the largest partial (by stream count)
-      partials.max_by { |p| p[:stream_count] }
-    end
-
-    # Check if incremental download is possible from existing partial
-    # @param partial_info [Hash] Info from find_any_partial_cache
-    # @return [Hash] Result with :possible, :reason, and details
-    def can_resume_from_partial?(partial_info)
-      return { possible: false, reason: :no_partial } unless partial_info
-
-      current_date = latest_dump_date
-
-      # Check if dump dates match
-      if partial_info[:dump_date] != current_date
-        return {
-          possible: false,
-          reason: :date_mismatch,
-          partial_date: partial_info[:dump_date],
-          latest_date: current_date
-        }
-      end
-
-      # Validate the partial file with Bz2Validator
-      require_relative "bz2_validator"
-      validation = Bz2Validator.validate_quick(partial_info[:path])
-      unless validation.valid?
-        return {
-          possible: false,
-          reason: :invalid_partial,
-          error: validation.message
-        }
-      end
-
-      # Verify file size matches expected offset
-      index_path = download_index
-      index = MultistreamIndex.new(index_path, cache_dir: @cache_dir)
-
-      expected_size = if partial_info[:stream_count] < index.stream_offsets.size
-                        index.stream_offsets[partial_info[:stream_count]]
-                      else
-                        # Partial has all streams - no need to resume
-                        return { possible: false, reason: :already_complete }
-                      end
-
-      actual_size = partial_info[:size]
-      if actual_size != expected_size
-        return {
-          possible: false,
-          reason: :size_mismatch,
-          expected: expected_size,
-          actual: actual_size
-        }
-      end
-
-      {
-        possible: true,
-        partial_info: partial_info,
-        current_streams: partial_info[:stream_count],
-        total_streams: index.stream_offsets.size,
-        current_size: actual_size
-      }
-    end
-
-    # Download full dump with incremental support
-    # @param force [Boolean] Force re-download
-    # @param interactive [Boolean] Prompt user for choices (default: true)
-    # @return [String] Path to downloaded file
-    def download_multistream_full(force: false, interactive: true)
-      full_path = cached_multistream_path
-
-      # If full dump exists, use it
-      if File.exist?(full_path) && !force
-        puts "Using cached full dump: #{File.basename(full_path)}"
-        $stdout.flush
-        return full_path
-      end
-
-      # Check for existing partial dump
-      partial = find_any_partial_cache
-      if partial && interactive
-        resume_info = can_resume_from_partial?(partial)
-
-        if resume_info[:possible]
-          # Same date - can resume
-          return handle_resumable_partial(partial, resume_info, force)
-        elsif resume_info[:reason] == :date_mismatch
-          # Different date - ask user
-          return handle_outdated_partial(partial, resume_info, force)
-        elsif resume_info[:reason] == :size_mismatch || resume_info[:reason] == :invalid_partial
-          # Corrupted partial - inform and re-download
-          puts "Warning: Existing partial dump appears corrupted."
-          puts "  Reason: #{resume_info[:reason]}"
-          puts "  Will download fresh copy."
-          FileUtils.rm_f(partial[:path])
-        end
-      end
-
-      # Standard full download
-      download_multistream(force: force, max_streams: nil)
-    end
-
-    private
-
-    def handle_resumable_partial(partial, resume_info, force)
-      current = resume_info[:current_streams]
-      total = resume_info[:total_streams]
-      current_size = resume_info[:current_size]
-
-      # Calculate remaining download size
-      index_path = cached_index_path
-      index = MultistreamIndex.new(index_path, cache_dir: @cache_dir)
-
-      # Get total file size from HTTP HEAD request
-      url = multistream_url
-      total_size = get_remote_file_size(url)
-      remaining_size = total_size - current_size
-
-      puts
-      puts "Found existing partial dump (same date):"
-      puts "  Current: #{current} streams (#{format_size(current_size)})"
-      puts "  Total:   #{total} streams (#{format_size(total_size)})"
-      puts "  Remaining: #{format_size(remaining_size)}"
-      puts
-
-      print "Download remaining data? [Y/n/f(ull fresh download)]: "
-      $stdout.flush
-      response = $stdin.gets&.strip&.downcase || "y"
-
-      case response
-      when "n", "no"
-        puts "Using existing partial dump."
-        partial[:path]
-      when "f", "full", "fresh"
-        puts "Downloading fresh full dump..."
-        FileUtils.rm_f(partial[:path])
-        download_multistream(force: true, max_streams: nil)
-      else
-        # Resume download
-        puts "Resuming download..."
-        download_incremental(partial[:path], current_size, total_size)
-      end
-    end
-
-    def handle_outdated_partial(partial, resume_info, force)
-      puts
-      puts "Found existing partial dump with different date:"
-      puts "  Partial dump: #{partial[:dump_date]} (#{partial[:stream_count]} streams, #{format_size(partial[:size])})"
-      puts "  Latest dump:  #{resume_info[:latest_date]}"
-      puts
-      puts "Options:"
-      puts "  [D] Delete old partial and download latest full dump (recommended)"
-      puts "  [K] Keep old partial, download latest full dump separately"
-      puts "  [U] Use old partial as-is (may have outdated content)"
-      puts
-
-      print "Choice [D/k/u]: "
-      $stdout.flush
-      response = $stdin.gets&.strip&.downcase || "d"
-
-      case response
-      when "k", "keep"
-        puts "Keeping old partial, downloading latest full dump..."
-        download_multistream(force: true, max_streams: nil)
-      when "u", "use"
-        puts "Using old partial dump (content may be outdated)."
-        partial[:path]
-      else
-        puts "Deleting old partial and downloading latest..."
-        FileUtils.rm_f(partial[:path])
-        download_multistream(force: true, max_streams: nil)
-      end
-    end
-
-    def download_incremental(partial_path, start_byte, total_size)
-      url = multistream_url
-      full_path = cached_multistream_path
-
-      uri = URI(url)
-      http = Net::HTTP.new(uri.host, uri.port)
-      http.use_ssl = (uri.scheme == "https")
-      http.open_timeout = DEFAULT_HTTP_TIMEOUT
-      http.read_timeout = DEFAULT_HTTP_TIMEOUT
-      if http.use_ssl?
-        http.verify_mode = OpenSSL::SSL::VERIFY_PEER
-      end
-
-      request = Net::HTTP::Get.new(uri)
-      request["Range"] = "bytes=#{start_byte}-"
-
-      # Copy partial to full path first, then append
-      FileUtils.cp(partial_path, full_path)
-
-      File.open(full_path, "ab") do |file|
-        http.request(request) do |response|
-          if response.code == "206"
-            remaining = total_size - start_byte
-            downloaded = 0
-
-            response.read_body do |chunk|
-              file.write(chunk)
-              downloaded += chunk.size
-              total_downloaded = start_byte + downloaded
-              percent = (total_downloaded * 100.0 / total_size).round(1)
-              print "\r  Progress: #{percent}% (#{format_size(total_downloaded)} / #{format_size(total_size)})"
-              $stdout.flush
-            end
-            puts
-          elsif response.code == "200"
-            # Server doesn't support Range - need full download
-            puts "\nServer doesn't support resume. Downloading full file..."
-            file.close
-            FileUtils.rm_f(full_path)
-            return download_multistream(force: true, max_streams: nil)
-          else
-            raise "Download failed: #{response.code} #{response.message}"
+      failures = Queue.new
+      queue = Queue.new
+      range_groups(missing).each { |group| queue << group }
+      workers = Array.new([PARALLEL_FETCHES, queue.size].min) do
+        Thread.new do
+          while (group = begin
+            queue.pop(true)
+          rescue ThreadError
+            nil
+          end)
+            fetch_group(store, group, failures)
           end
         end
       end
-
-      # Validate the combined file
-      require_relative "bz2_validator"
-      validation = Bz2Validator.validate_quick(full_path)
-      unless validation.valid?
-        puts "Warning: Combined file validation failed. Re-downloading..."
-        FileUtils.rm_f(full_path)
-        return download_multistream(force: true, max_streams: nil)
+      workers.each(&:join)
+      until failures.empty?
+        offset, message = failures.pop
+        warn "  Could not fetch the range at offset #{offset}: #{message}"
       end
-
-      puts "Successfully resumed download!"
-
-      # Optionally remove the partial file
-      FileUtils.rm_f(partial_path) if partial_path != full_path
-
-      full_path
+      store
     end
 
-    def get_remote_file_size(url)
-      uri = URI(url)
-      http = Net::HTTP.new(uri.host, uri.port)
-      http.use_ssl = (uri.scheme == "https")
-      http.open_timeout = DEFAULT_HTTP_TIMEOUT
-      http.read_timeout = DEFAULT_HTTP_TIMEOUT
-      if http.use_ssl?
-        http.verify_mode = OpenSSL::SSL::VERIFY_PEER
+    # The dump's <siteinfo> (namespaces and their case rules), kept with the
+    # version once read from the dump's first stream
+    # @param header_end [Integer] where the stream holding the siteinfo ends
+    # @return [SiteInfo]
+    def site_info(header_end)
+      path = File.join(snapshot.dir(@cache_dir), "siteinfo.xml")
+      FileUtils.rm_f(path) if File.exist?(path) && !SiteInfo.parse(File.read(path)).valid?
+      unless File.exist?(path)
+        full = verified_full_dump
+        data = full ? File.binread(full, header_end) : fetch_streams([[0, header_end]]).read_range(0, header_end)
+        xml = Wp2txt.decompress_bz2(data, offset: 0)[%r{<siteinfo\b.*?</siteinfo>}m]
+        raise SnapshotError, "#{@lang}wiki #{snapshot.date}: no siteinfo at the start of the dump" unless xml
+
+        write_atomically(path, xml)
       end
+      site = SiteInfo.parse(File.read(path))
+      raise SnapshotError, "#{@lang}wiki #{snapshot.date}: the siteinfo at the start of the dump is incomplete" unless site.valid?
 
-      request = Net::HTTP::Head.new(uri)
-      response = http.request(request)
-
-      response["Content-Length"]&.to_i || 0
-    end
-
-    public
-
-    # Path for partial multistream cache
-    def cached_partial_multistream_path(stream_count)
-      File.join(@cache_dir, "#{@lang}wiki-#{latest_dump_date}-multistream-#{stream_count}streams.xml.bz2")
+      site
     end
 
     # Get paths for cached files
@@ -956,10 +708,15 @@ module Wp2txt
       }
     end
 
+    # Everything cached for this language: dumps, indexes built from them,
+    # fetched ranges, and files set aside after failing a check
+    def cache_entries
+      self.class.lang_cache_entries(@cache_dir, @lang)
+    end
+
     # Clear cache for this language
     def clear_cache!
-      lang_dir = File.join(@cache_dir, "#{@lang}wiki")
-      FileUtils.rm_rf(lang_dir) if File.exist?(lang_dir)
+      cache_entries.each { |path| FileUtils.rm_rf(path) }
     end
 
     # Clear all cache
@@ -967,46 +724,414 @@ module Wp2txt
       FileUtils.rm_rf(cache_dir) if File.exist?(cache_dir)
     end
 
-    # Get status for all cached languages
+    def self.lang_cache_entries(cache_dir, lang)
+      Dir.glob(File.join(cache_dir, "#{lang}wiki-*"))
+    end
+
+    # Status for every cached language, read from the cache alone
+    # @return [Hash{Symbol => Hash}]
     def self.all_cache_status(cache_dir = DEFAULT_CACHE_DIR)
       return {} unless File.exist?(cache_dir)
 
-      status = {}
-      Dir.glob(File.join(cache_dir, "*wiki")).each do |lang_dir|
-        lang = File.basename(lang_dir).sub(/wiki$/, "").to_sym
-        manager = new(lang, cache_dir: cache_dir)
-        status[lang] = manager.cache_status
-      rescue IOError, Errno::ENOENT, Errno::EACCES, JSON::ParserError => e
-        status[lang] = { error: e.message }
-      end
-      status
+      langs = Dir.glob(File.join(cache_dir, "*wiki-*")).filter_map { |p| File.basename(p)[/\A([a-z][a-z_-]*)wiki-/, 1] }.uniq
+      langs.sort.to_h { |lang| [lang.to_sym, cached_files_status(cache_dir, lang)] }
+    end
+
+    def self.cached_files_status(cache_dir, lang)
+      entries = lang_cache_entries(cache_dir, lang)
+      names = entries.map { |p| File.basename(p) }
+      dates = names.filter_map { |n| n[/\A#{Regexp.escape(lang)}wiki-(\d{8})-/, 1] }.uniq.sort
+      date = dates.last
+      flat = ->(suffix) { File.join(cache_dir, "#{lang}wiki-#{date}-#{suffix}") }
+      size_of = ->(path) { File.file?(path) ? File.size(path) : 0 }
+      stream_dirs = entries.select { |p| File.directory?(p) && File.basename(p).match?(/-\d{8}-\h{12}\z/) }
+      {
+        dump_date: date,
+        dates: dates,
+        index_size: date ? size_of.(flat.("multistream-index.txt.bz2")) : 0,
+        multistream_size: date ? size_of.(flat.("multistream.xml.bz2")) : 0,
+        streams_size: stream_dirs.sum { |d| Dir.glob(File.join(d, "streams", "*.bz2")).sum { |f| File.size(f) } },
+        legacy_partials: entries.select { |p| p.match?(/-multistream-\d+streams\.xml\.bz2\z/) },
+        set_aside: entries.select { |p| p.include?(".bad-") },
+        fresh: date ? Wp2txt.file_fresh?(flat.("multistream-index.txt.bz2"), DEFAULT_DUMP_EXPIRY_DAYS) : false
+      }
     end
 
     private
 
-    def fetch_latest_dump_date
-      # Try to find the latest available dump
-      wiki = "#{@lang}wiki"
-      uri = URI("#{DUMP_BASE_URL}/#{wiki}/")
+    # --- choosing the version -------------------------------------------
 
+    def select_snapshot
+      if @dump_date
+        @snapshot_origin = :requested
+        return snapshot_for_date(@dump_date)
+      end
+      unless @update
+        recent = recently_checked_snapshot
+        if recent
+          @snapshot_origin = :recent
+          return recent
+        end
+      end
+      begin
+        snap = newest_finished_snapshot
+        record_check(snap)
+        @snapshot_origin = :checked
+        snap
+      rescue *NETWORK_ERRORS => e
+        raise Wp2txt::NetworkError, "cannot reach #{DUMP_BASE_URL} (#{e.message})" if @update
+
+        fallback = cached_snapshots.max_by(&:date)
+        raise Wp2txt::NetworkError, "cannot reach #{DUMP_BASE_URL} and no dump version is cached for #{@lang} (#{e.message})" unless fallback
+
+        warn "Cannot reach #{DUMP_BASE_URL} (#{e.message}); using the cached dump of #{fallback.date}"
+        @snapshot_origin = :offline
+        fallback
+      end
+    end
+
+    # The version of a given date: the cached one when it is there (newest
+    # check first), otherwise its status fetched now
+    def snapshot_for_date(date)
+      raise ArgumentError, "dump date must be YYYYMMDD: #{date}" unless date.match?(/\A\d{8}\z/)
+
+      cached = cached_snapshots(date)
+      unless cached.empty?
+        record = read_check_record
+        return cached.find { |s| s.id == record&.dig("snapshot") } || cached.max_by { |s| File.mtime(status_path(s)) }
+      end
+
+      snap = DumpSnapshot.parse(@lang, date, fetch_status(date))
+      save_snapshot(snap)
+    end
+
+    def recently_checked_snapshot
+      record = read_check_record
+      return nil unless record
+
+      checked_at = Time.parse(record["checked_at"].to_s)
+      return nil if Time.now - checked_at > Wp2txt.days_to_seconds(@dump_expiry_days)
+
+      cached_snapshots(record["date"].to_s).find { |s| s.id == record["snapshot"] }
+    rescue ArgumentError
+      nil
+    end
+
+    def newest_finished_snapshot
+      reasons = []
+      list_dump_dates.first(MAX_DATES_TRIED).each do |date|
+        snap = DumpSnapshot.parse(@lang, date, fetch_status(date))
+        return save_snapshot(snap)
+      rescue SnapshotError => e
+        reasons << e.message
+      end
+      raise SnapshotError, "no finished multistream dump among the newest #{MAX_DATES_TRIED} for #{@lang}wiki: #{reasons.join('; ')}"
+    end
+
+    # Versions cached for this language (optionally of one date), each read
+    # back from its saved status
+    def cached_snapshots(date = "*")
+      Dir.glob(File.join(@cache_dir, "#{@lang}wiki-#{date}-*", "dumpstatus.json")).filter_map do |path|
+        snap_date = File.basename(File.dirname(path))[/-(\d{8})-\h{12}\z/, 1]
+        next unless snap_date
+
+        snap = DumpSnapshot.parse(@lang, snap_date, File.read(path))
+        snap if File.dirname(path) == snap.dir(@cache_dir)
+      rescue SnapshotError
+        nil
+      end
+    end
+
+    def status_path(snap)
+      File.join(snap.dir(@cache_dir), "dumpstatus.json")
+    end
+
+    def save_snapshot(snap)
+      path = status_path(snap)
+      write_atomically(path, snap.status_json) unless File.exist?(path)
+      snap
+    end
+
+    def check_record_path
+      File.join(@cache_dir, "#{@lang}wiki-checked.json")
+    end
+
+    def read_check_record
+      JSON.parse(File.read(check_record_path))
+    rescue Errno::ENOENT, JSON::ParserError
+      nil
+    end
+
+    def record_check(snap)
+      write_atomically(check_record_path, JSON.generate(
+        "checked_at" => Time.now.utc.iso8601, "date" => snap.date, "snapshot" => snap.id
+      ))
+    end
+
+    def fetch_status(date)
+      uri = URI("#{DUMP_BASE_URL}/#{@lang}wiki/#{date}/dumpstatus.json")
       response = Wp2txt.ssl_safe_get(uri)
-      raise("Failed to fetch dump list for #{wiki}") unless response.is_a?(Net::HTTPSuccess)
+      return response.body if response.is_a?(Net::HTTPSuccess)
+      raise SnapshotError, "#{@lang}wiki #{date}: no dump status (#{response.code})" if response.is_a?(Net::HTTPNotFound)
 
-      # Find dates in format YYYYMMDD
-      dates = response.body.scan(/href="(\d{8})\/"/).flatten
-      dates.sort.last || raise("No dumps found for #{wiki}")
+      raise Wp2txt::NetworkError, "#{uri}: #{response.code} #{response.message}"
+    end
+
+    # Dump dates listed on the server, newest first
+    def list_dump_dates
+      uri = URI("#{DUMP_BASE_URL}/#{@lang}wiki/")
+      response = Wp2txt.ssl_safe_get(uri)
+      raise Wp2txt::NetworkError, "Failed to fetch dump list for #{@lang}wiki (#{response.code})" unless response.is_a?(Net::HTTPSuccess)
+
+      dates = response.body.scan(%r{href="(\d{8})/"}).flatten.uniq.sort.reverse
+      raise SnapshotError, "No dumps found for #{@lang}wiki" if dates.empty?
+
+      dates
     end
 
     def index_url
-      wiki = "#{@lang}wiki"
-      date = latest_dump_date
-      "#{DUMP_BASE_URL}/#{wiki}/#{date}/#{wiki}-#{date}-pages-articles-multistream-index.txt.bz2"
+      file_url(snapshot.index_file)
     end
 
     def multistream_url
-      wiki = "#{@lang}wiki"
-      date = latest_dump_date
-      "#{DUMP_BASE_URL}/#{wiki}/#{date}/#{wiki}-#{date}-pages-articles-multistream.xml.bz2"
+      file_url(snapshot.dump_file)
+    end
+
+    def file_url(info)
+      "#{DUMP_BASE_URL}/#{@lang}wiki/#{snapshot.date}/#{info.name}"
+    end
+
+    # --- checking cached files ------------------------------------------
+
+    # The version's own name for one of its files: a hard link, in the
+    # version's directory, to the very file that was checked against the
+    # version. Readers use it, so whatever later happens to the cache's shared
+    # name for the file (another version of the same date put there), they
+    # keep reading what was checked. It exists only once the file has passed.
+    def pinned_path(info)
+      File.join(snapshot.dir(@cache_dir), info.name)
+    end
+
+    # Use a cached file once it matches the version, else fetch it. A cached
+    # file that does not match is set aside, never overwritten, so a process
+    # still reading it is not affected.
+    # @return [String] the pinned path of the file
+    def ensure_file(info, path, url, force:, label:)
+      pinned = pinned_path(info)
+      if !force && usable_pin?(info)
+        puts "Using cached #{label}: #{File.basename(path)}"
+        $stdout.flush
+        return pinned
+      end
+
+      if File.exist?(path) && !force
+        if File.exist?(download_meta_path(path))
+          puts "Resuming the #{label} download: #{File.basename(path)}"
+        elsif (checked = check_and_pin(info, path))
+          puts "Using cached #{label}: #{File.basename(path)}"
+          $stdout.flush
+          return checked
+        else
+          set_aside(path)
+        end
+      end
+
+      puts "Downloading #{label}: #{url}"
+      $stdout.flush
+      download_file(url, path, expected_size: info.size, sha1: info.sha1, pin_to: pinned)
+      pinned
+    end
+
+    # Whether the version's pinned file is there and still of the version's
+    # size; one that is not is set aside, to be checked or fetched again
+    def usable_pin?(info)
+      pinned = pinned_path(info)
+      return false unless File.exist?(pinned) || File.symlink?(pinned)
+      return true if File.file?(pinned) && !File.symlink?(pinned) && File.size(pinned) == info.size
+
+      set_aside(pinned)
+      false
+    end
+
+    # Whether path names the very file pinned for the version
+    def pinned_file?(info, path)
+      pinned = pinned_path(info)
+      return false unless File.exist?(path) && File.exist?(pinned)
+
+      a = File.stat(path)
+      b = File.stat(pinned)
+      a.ino == b.ino && a.dev == b.dev
+    end
+
+    # Make target another name of source, replacing whatever target named
+    def link_atomically(source, target)
+      tmp = "#{target}.#{Process.pid}.#{SecureRandom.hex(4)}.link"
+      File.link(source, tmp)
+      File.rename(tmp, target)
+    rescue Errno::EPERM, Errno::EXDEV, Errno::ENOTSUP, Errno::EMLINK => e
+      raise SnapshotError, "cannot keep #{File.basename(source)} for dump version #{snapshot.date}: the cache directory " \
+                           "must allow hard links (#{e.message})"
+    ensure
+      FileUtils.rm_f(tmp) if tmp && File.exist?(tmp)
+    end
+
+    # Check the file at path against the version through one open
+    # descriptor, and pin what was checked
+    # @return [String, nil] the pinned path, or nil when the file does not match
+    def check_and_pin(info, path)
+      File.open(path, "rb") do |io|
+        return nil unless io.stat.size == info.size
+
+        puts "Checking #{File.basename(path)} (#{format_size(info.size)})..." if info.size >= PROGRESS_MIN_BYTES
+        digest = Digest::SHA1.new
+        while (chunk = io.read(4 * 1024 * 1024))
+          digest << chunk
+        end
+        return nil unless digest.hexdigest == info.sha1
+
+        pin(info, path, io.stat)
+      end
+    end
+
+    # Link the version's name to the file at path, provided path still names
+    # the file that was checked (stat taken from the checked descriptor)
+    def pin(info, path, checked_stat)
+      pinned = pinned_path(info)
+      FileUtils.mkdir_p(File.dirname(pinned))
+      tmp = "#{pinned}.#{Process.pid}.#{SecureRandom.hex(4)}.link"
+      begin
+        File.link(path, tmp)
+      rescue Errno::EPERM, Errno::EXDEV, Errno::ENOTSUP, Errno::EMLINK => e
+        raise SnapshotError, "cannot keep #{File.basename(path)} for dump version #{snapshot.date}: the cache directory " \
+                             "must allow hard links (#{e.message})"
+      end
+      linked = File.stat(tmp)
+      unless linked.ino == checked_stat.ino && linked.dev == checked_stat.dev
+        raise SnapshotError, "#{File.basename(path)} changed while it was being checked"
+      end
+
+      File.rename(tmp, pinned)
+      pinned
+    ensure
+      FileUtils.rm_f(tmp) if tmp && File.exist?(tmp)
+    end
+
+    def set_aside(path)
+      target = "#{path}.bad-#{Time.now.utc.strftime('%Y%m%dT%H%M%SZ')}"
+      File.rename(path, target)
+      warn "#{File.basename(path)} does not match dump version #{snapshot.date}; set aside as #{File.basename(target)}"
+    end
+
+    # --- fetching ---------------------------------------------------------
+
+    # Contiguous ranges, merged into groups no larger than MAX_GROUP_BYTES
+    def range_groups(ranges)
+      ranges.each_with_object([]) do |(s, e), groups|
+        last = groups.last
+        if last && last.last[1] == s && e - last.first[0] <= MAX_GROUP_BYTES
+          last << [s, e]
+        else
+          groups << [[s, e]]
+        end
+      end
+    end
+
+    def fetch_group(store, group, failures)
+      start = group.first[0]
+      finish = group.last[1]
+      data = with_attempts { fetch_bytes(multistream_url, start, finish - 1) }
+      group.each do |s, e|
+        store.store(s, e, data.byteslice(s - start, e - s))
+      rescue StreamError => e
+        failures << [s, e.message]
+      end
+    rescue Wp2txt::NetworkError, *NETWORK_ERRORS => e
+      group.each { |s, _| failures << [s, e.message] }
+    end
+
+    def with_attempts
+      attempts = 0
+      begin
+        attempts += 1
+        yield
+      rescue TransientFetchError, *(NETWORK_ERRORS - [Wp2txt::NetworkError]) => e
+        raise TransientFetchError, e.message if attempts >= FETCH_ATTEMPTS
+
+        delay = 2**attempts
+        warn "  Network error (attempt #{attempts}/#{FETCH_ATTEMPTS}): #{e.message}. Retrying in #{delay}s..."
+        sleep delay
+        retry
+      end
+    end
+
+    def http_for(uri)
+      http = Net::HTTP.new(uri.host, uri.port)
+      http.use_ssl = (uri.scheme == "https")
+      http.open_timeout = DEFAULT_HTTP_TIMEOUT
+      http.read_timeout = DEFAULT_HTTP_TIMEOUT
+      http.verify_mode = OpenSSL::SSL::VERIFY_PEER if http.use_ssl?
+      http
+    end
+
+    # Bytes first..last (inclusive) of a file of this version, checked against
+    # the response's Content-Range and the size the version records
+    def fetch_bytes(url, first, last)
+      uri = URI(url)
+      request = Net::HTTP::Get.new(uri)
+      request["Range"] = "bytes=#{first}-#{last}"
+      expected = last - first + 1
+      data = +"".b
+      http_for(uri).request(request) do |response|
+        check_partial_response(response, first, last, snapshot.dump_file.size)
+        check_validators(response)
+        response.read_body do |chunk|
+          data << chunk
+          raise Wp2txt::NetworkError, "#{url}: more data than the #{expected} bytes asked for" if data.bytesize > expected
+        end
+      end
+      raise TransientFetchError, "#{url}: #{data.bytesize} of #{expected} bytes received" if data.bytesize < expected
+
+      data
+    end
+
+    def check_partial_response(response, first, last, total)
+      code = response.code.to_i
+      raise TransientFetchError, "#{response.code} #{response.message}" if code >= 500 || code == 429
+      unless code == 206
+        raise Wp2txt::NetworkError, "the server answered a range request with #{response.code}, not 206"
+      end
+
+      range = response["Content-Range"].to_s.match(%r{\Abytes (\d+)-(\d+)/(\d+|\*)\z})
+      unless range && range[1].to_i == first && range[2].to_i == last && range[3] == total.to_s
+        raise Wp2txt::NetworkError, "unexpected Content-Range #{response['Content-Range'].inspect} " \
+                                    "for bytes #{first}-#{last} of #{total}"
+      end
+    end
+
+    # The ETag and Last-Modified of the dump file are recorded with the version
+    # at its first range and must match on every later one: ranges of a file
+    # replaced on the server would decompress fine and still not belong together
+    def check_validators(response)
+      seen = { "etag" => response["ETag"], "last_modified" => response["Last-Modified"] }.compact
+      return if seen.empty?
+
+      FileUtils.mkdir_p(snapshot.dir(@cache_dir))
+      File.open(File.join(snapshot.dir(@cache_dir), "validators.lock"), File::RDWR | File::CREAT, 0o644) do |lock|
+        # One lock for threads and processes alike: each opens its own descriptor
+        lock.flock(File::LOCK_EX)
+        path = File.join(snapshot.dir(@cache_dir), "validators.json")
+        recorded = begin
+          JSON.parse(File.read(path))
+        rescue Errno::ENOENT, JSON::ParserError
+          {}
+        end
+        changed = seen.select { |key, value| recorded.key?(key) && recorded[key] != value }
+        unless changed.empty?
+          raise Wp2txt::NetworkError, "the dump file on the server is not the one fetched before " \
+                                      "(#{changed.keys.join(', ')} changed); check for a newer version with --update-cache"
+        end
+        write_atomically(path, JSON.pretty_generate(recorded.merge(seen))) if (seen.keys - recorded.keys).any?
+      end
     end
 
     # Download metadata file path for tracking resumable downloads
@@ -1014,20 +1139,15 @@ module Wp2txt
       "#{path}.wp2txt_download"
     end
 
+    def part_path(path)
+      "#{path}.part"
+    end
+
     # Get remote file info via HEAD request
     # @return [Hash] { size:, etag:, last_modified: }
     def get_remote_file_info(url)
       uri = URI(url)
-      http = Net::HTTP.new(uri.host, uri.port)
-      http.use_ssl = (uri.scheme == "https")
-      http.open_timeout = DEFAULT_HTTP_TIMEOUT
-      http.read_timeout = DEFAULT_HTTP_TIMEOUT
-      if http.use_ssl?
-        http.verify_mode = OpenSSL::SSL::VERIFY_PEER
-      end
-
-      request = Net::HTTP::Head.new(uri)
-      response = http.request(request)
+      response = http_for(uri).request(Net::HTTP::Head.new(uri))
 
       {
         size: response["Content-Length"]&.to_i || 0,
@@ -1067,30 +1187,26 @@ module Wp2txt
 
     # Check if resume is safe (server file hasn't changed)
     def can_resume_download?(path, url)
-      return false unless File.exist?(path)
+      return false unless File.exist?(part_path(path))
 
       meta = load_download_meta(path)
-      return false unless meta
+      return false unless meta && meta[:url] == url
 
       # Check if metadata is not too old (max 7 days)
       if meta[:started_at]
         started = Time.parse(meta[:started_at]) rescue nil
-        if started && (Time.now - started) > days_to_seconds(RESUME_METADATA_MAX_AGE_DAYS)
+        if started && (Time.now - started) > Wp2txt.days_to_seconds(RESUME_METADATA_MAX_AGE_DAYS)
           puts "  Partial download is too old (>#{RESUME_METADATA_MAX_AGE_DAYS} days). Starting fresh."
           return false
         end
       end
 
-      # Get current remote file info
       remote_info = get_remote_file_info(url)
-
-      # Check if ETag matches (most reliable)
       if meta[:etag] && remote_info[:etag]
         if meta[:etag] != remote_info[:etag]
           puts "  Server file has changed (ETag mismatch). Starting fresh."
           return false
         end
-      # Fallback: check Last-Modified
       elsif meta[:last_modified] && remote_info[:last_modified]
         if meta[:last_modified] != remote_info[:last_modified]
           puts "  Server file has changed (Last-Modified mismatch). Starting fresh."
@@ -1098,7 +1214,6 @@ module Wp2txt
         end
       end
 
-      # Check if server supports Range requests
       unless remote_info[:accept_ranges]
         puts "  Server doesn't support resume. Starting fresh."
         return false
@@ -1107,324 +1222,277 @@ module Wp2txt
       true
     end
 
-    def download_file(url, path)
-      uri = URI(url)
+    # Download a whole file into <path>.part, resuming an interrupted
+    # download of the same file, and put it in place only once it is complete
+    # (and, when known, of the expected size and SHA-1). One process at a
+    # time downloads a given file; the lock goes with the process.
+    # @param pin_to [String, nil] also link the finished file under this name
+    def download_file(url, path, expected_size: nil, sha1: nil, pin_to: nil)
       FileUtils.mkdir_p(File.dirname(path))
+      File.open("#{path}.lock", File::RDWR | File::CREAT, 0o644) do |lock|
+        unless lock.flock(File::LOCK_EX | File::LOCK_NB)
+          raise Wp2txt::NetworkError, "another process is downloading #{File.basename(path)}"
+        end
 
-      # Check for resumable download
-      partial_size = File.exist?(path) ? File.size(path) : 0
-      resume_mode = false
-
-      if partial_size > 0 && can_resume_download?(path, url)
-        meta = load_download_meta(path)
-        total_size = meta[:size]
-        if partial_size < total_size
-          resume_mode = true
-          puts "  Resuming download from #{format_size(partial_size)} / #{format_size(total_size)} (#{(partial_size * 100.0 / total_size).round(1)}%)"
-        elsif partial_size == total_size
-          puts "  Download already complete."
+        adopt_legacy_partial(path)
+        with_attempts { download_to_part(url, path, expected_size) }
+        part = part_path(path)
+        actual = File.size(part)
+        raise Wp2txt::NetworkError, "#{File.basename(path)}: #{actual} bytes, expected #{expected_size}" \
+          if expected_size && actual != expected_size
+        if sha1 && Digest::SHA1.file(part).hexdigest != sha1
+          FileUtils.rm_f(part)
           cleanup_download_meta(path)
-          return path
-        else
-          # Partial is larger than expected - corrupted, start fresh
-          puts "  Partial file corrupted (size mismatch). Starting fresh."
-          FileUtils.rm_f(path)
-          partial_size = 0
+          raise Wp2txt::NetworkError, "#{File.basename(path)} does not match the SHA-1 the dump status records"
         end
-      elsif partial_size > 0
-        # Can't resume - remove partial and start fresh
-        FileUtils.rm_f(path)
+
+        if pin_to
+          FileUtils.mkdir_p(File.dirname(pin_to))
+          link_atomically(part, pin_to)
+        end
+        File.rename(part, path)
         cleanup_download_meta(path)
-        partial_size = 0
       end
-
-      http = Net::HTTP.new(uri.host, uri.port)
-      http.use_ssl = (uri.scheme == "https")
-      http.open_timeout = DEFAULT_HTTP_TIMEOUT
-      http.read_timeout = DEFAULT_HTTP_TIMEOUT
-      if http.use_ssl?
-        http.verify_mode = OpenSSL::SSL::VERIFY_PEER
-      end
-
-      request = Net::HTTP::Get.new(uri)
-
-      if resume_mode
-        request["Range"] = "bytes=#{partial_size}-"
-        file_mode = "ab"  # Append mode
-      else
-        file_mode = "wb"  # Write mode (overwrite)
-        # Save metadata for potential future resume
-        remote_info = get_remote_file_info(url)
-        save_download_meta(path, url, remote_info) if remote_info[:size] > 0
-      end
-
-      File.open(path, file_mode) do |file|
-        http.request(request) do |response|
-          if response.code == "200" || response.code == "206"
-            total = if resume_mode
-                      load_download_meta(path)[:size]
-                    else
-                      response["Content-Length"]&.to_i
-                    end
-            downloaded = partial_size
-
-            response.read_body do |chunk|
-              file.write(chunk)
-              downloaded += chunk.size
-              if total && total > 0
-                percent = (downloaded * 100.0 / total).round(1)
-                print "\r  Progress: #{percent}% (#{format_size(downloaded)} / #{format_size(total)})"
-                $stdout.flush
-              end
-            end
-            puts
-          elsif response.code == "416"
-            # Range Not Satisfiable - file might be complete or corrupted
-            puts "\n  Range error. Verifying file..."
-            remote_info = get_remote_file_info(url)
-            if File.size(path) == remote_info[:size]
-              puts "  File is already complete."
-            else
-              puts "  File corrupted. Re-downloading..."
-              file.close
-              FileUtils.rm_f(path)
-              cleanup_download_meta(path)
-              return download_file(url, path)
-            end
-          else
-            raise "Download failed: #{response.code} #{response.message}"
-          end
-        end
-      end
-
-      # Clean up metadata on successful completion
-      cleanup_download_meta(path)
-
       path
     end
 
-    # Download a range of bytes from a URL using HTTP Range header
-    def download_file_range(url, path, start_byte, end_byte)
+    # Downloads interrupted before this version wrote straight to the final
+    # path with a .wp2txt_download record; continue them as a part file
+    def adopt_legacy_partial(path)
+      return unless File.exist?(path) && File.exist?(download_meta_path(path)) && !File.exist?(part_path(path))
+
+      File.rename(path, part_path(path))
+    end
+
+    def download_to_part(url, path, expected_size)
       uri = URI(url)
-
-      FileUtils.mkdir_p(File.dirname(path))
-
-      http = Net::HTTP.new(uri.host, uri.port)
-      http.use_ssl = (uri.scheme == "https")
-      http.open_timeout = DEFAULT_HTTP_TIMEOUT
-      http.read_timeout = DEFAULT_HTTP_TIMEOUT
-      if http.use_ssl?
-        http.verify_mode = OpenSSL::SSL::VERIFY_PEER
+      part = part_path(path)
+      offset = File.exist?(part) ? File.size(part) : 0
+      resume = offset.positive? && can_resume_download?(path, url)
+      # A part file longer than the whole file cannot be continued
+      resume = false if resume && expected_size && offset > expected_size
+      unless resume
+        FileUtils.rm_f(part)
+        offset = 0
+        remote_info = get_remote_file_info(url)
+        save_download_meta(path, url, remote_info) if remote_info[:size].positive?
       end
+      total = expected_size || load_download_meta(path)&.dig(:size)
+      return if resume && total && offset == total
 
       request = Net::HTTP::Get.new(uri)
-      request["Range"] = "bytes=#{start_byte}-#{end_byte}"
-
-      File.open(path, "wb") do |file|
-        http.request(request) do |response|
-          if response.code == "206" || response.code == "200"
-            total = end_byte - start_byte + 1
-            downloaded = 0
-
-            response.read_body do |chunk|
-              file.write(chunk)
-              downloaded += chunk.size
-              percent = (downloaded * 100.0 / total).round(1)
-              print "\r  Progress: #{percent}% (#{format_size(downloaded)} / #{format_size(total)})"
-              $stdout.flush
-            end
-            puts
+      request["Range"] = "bytes=#{offset}-" if resume
+      puts "  Resuming from #{format_size(offset)}" if resume
+      File.open(part, resume ? "ab" : "wb") do |file|
+        http_for(uri).request(request) do |response|
+          if resume
+            check_partial_response(response, offset, total - 1, total) if total
           else
-            raise "Download failed: #{response.code} #{response.message}"
+            code = response.code.to_i
+            raise TransientFetchError, "#{response.code} #{response.message}" if code >= 500 || code == 429
+            raise Wp2txt::NetworkError, "Download failed: #{response.code} #{response.message}" unless code == 200
           end
+          total ||= response["Content-Length"]&.to_i
+          downloaded = offset
+          response.read_body do |chunk|
+            file.write(chunk)
+            downloaded += chunk.bytesize
+            raise Wp2txt::NetworkError, "#{url}: more data than the #{total} bytes expected" if total && downloaded > total
+
+            show_progress(downloaded, total)
+          end
+          puts if total && total >= PROGRESS_MIN_BYTES
         end
       end
+      written = File.size(part)
+      raise TransientFetchError, "#{url}: #{written} of #{total} bytes received" if total && written < total
+    end
 
-      path
+    def show_progress(done, total)
+      return unless total && total >= PROGRESS_MIN_BYTES
+
+      print "\r  Progress: #{(done * 100.0 / total).round(1)}% (#{format_size(done)} / #{format_size(total)})"
+      $stdout.flush
+    end
+
+    def write_atomically(path, content)
+      FileUtils.mkdir_p(File.dirname(path))
+      tmp = "#{path}.#{Process.pid}.#{SecureRandom.hex(4)}.part"
+      File.write(tmp, content)
+      File.rename(tmp, path)
+    ensure
+      FileUtils.rm_f(tmp) if tmp && File.exist?(tmp)
     end
   end
 
-  # Fetches category members from Wikipedia API
-  # Uses SQLite-based CategoryCache for efficient repeated access
+  # Lists the articles of a Wikipedia category (and of its subcategories down
+  # to max_depth) through the MediaWiki API, as it is now, not as of a dump.
+  #
+  # Subcategories are followed by page ID, breadth first, each from the
+  # shallowest depth it is reached at, so the result does not depend on the
+  # order the API lists them in. A listing that cannot be read in full raises
+  # IncompleteListing, which carries what was read; it is never passed off as
+  # the whole category.
   class CategoryFetcher
     API_ENDPOINT = "https://%s.wikipedia.org/w/api.php"
     MAX_LIMIT = 500
     RATE_LIMIT_DELAY = 0.1
 
-    attr_reader :lang, :category, :max_depth, :cache_expiry_days
+    # A category listing and how far it got
+    # articles: title => page ID; categories: [{name:, id:, depth:, article_count:}]
+    Listing = Struct.new(:articles, :categories, :complete, :error, :started_at, :finished_at, keyword_init: true)
 
-    def initialize(lang, category, max_depth: 0, cache_expiry_days: nil, cache_dir: nil)
+    # Raised when the API cannot list a category in full
+    class ListingError < Wp2txt::NetworkError; end
+
+    # Raised when a listing stops part way; #listing holds what was read
+    class IncompleteListing < Wp2txt::NetworkError
+      attr_reader :listing
+
+      def initialize(message, listing)
+        super(message)
+        @listing = listing
+      end
+    end
+
+    # Raised when the category does not exist on the wiki
+    class CategoryNotFound < Wp2txt::Error; end
+
+    attr_reader :lang, :category, :max_depth
+
+    def initialize(lang, category, max_depth: 0)
       @lang = lang.to_s
+      @requested = category.to_s.strip
       @category = normalize_category_name(category)
       @max_depth = max_depth
-      @cache_expiry_days = cache_expiry_days || Wp2txt::DEFAULT_CATEGORY_CACHE_EXPIRY_DAYS
-      @cache_dir = cache_dir
-      @cache = nil
-      @visited_categories = Set.new
     end
 
-    # Enable caching of category member lists
-    # @param cache_dir [String] Directory for cache files
-    def enable_cache(cache_dir)
-      @cache_dir = cache_dir
-      @cache = CategoryCache.new(@lang, cache_dir: cache_dir, expiry_days: @cache_expiry_days)
-    end
+    # The listing, read once and kept for later calls
+    # @return [Listing]
+    # @raise [IncompleteListing, CategoryNotFound]
+    def fetch_listing
+      @listing ||= read_listing
+      raise IncompleteListing.new("the listing of #{@category} could not be read in full: #{@listing.error}", @listing) \
+        unless @listing.complete
 
-    # Get the category cache instance
-    # Creates one if caching is enabled but cache not yet initialized
-    def cache
-      return @cache if @cache
-      return nil unless @cache_dir
-
-      @cache = CategoryCache.new(@lang, cache_dir: @cache_dir, expiry_days: @cache_expiry_days)
+      @listing
     end
 
     # Preview mode - returns statistics without full article list
     def fetch_preview
-      @visited_categories = Set.new
-      subcategories = []
-      total_articles = 0
+      preview_of(fetch_listing)
+    end
 
-      fetch_category_stats(@category, 0, subcategories)
-
-      total_articles = subcategories.sum { |s| s[:article_count] }
-
+    def preview_of(listing)
       {
         category: @category,
         depth: @max_depth,
-        subcategories: subcategories,
-        total_subcategories: subcategories.size - 1,
-        total_articles: total_articles
+        subcategories: listing.categories.map { |c| { name: c[:name], article_count: c[:article_count] } },
+        total_subcategories: [listing.categories.size - 1, 0].max,
+        total_articles: listing.articles.size
       }
     end
 
     # Fetch all article titles in the category (and subcategories if depth > 0)
     def fetch_articles
-      @visited_categories = Set.new
-      @articles = []
-      fetch_category_members(@category, 0)
-      @articles.uniq
+      fetch_listing.articles.keys
     end
 
     private
 
     def normalize_category_name(name)
-      name.to_s.sub(/^[Cc]ategory:/, "").strip
+      name.to_s.strip.sub(/\A[Cc]ategory:/, "").strip
     end
 
-    def fetch_category_stats(category_name, current_depth, results)
-      return if @visited_categories.include?(category_name)
-      @visited_categories << category_name
+    def read_listing
+      started_at = Time.now.utc
+      articles = {}
+      categories = []
+      current = nil
+      root = resolve_root
+      raise CategoryNotFound, "category not found on #{@lang}.wikipedia.org: #{@requested}" unless root
 
-      cached = load_from_cache(category_name)
-      if cached
-        results << { name: category_name, article_count: (cached[:pages] || []).size }
-        if current_depth < @max_depth
-          (cached[:subcats] || []).each do |subcat|
-            fetch_category_stats(subcat, current_depth + 1, results)
+      visited = Set[root[:id]]
+      level = [root]
+      depth = 0
+      until level.empty?
+        next_level = []
+        level.each do |cat|
+          current = cat
+          count = 0
+          list_members(cat[:id]) do |member|
+            case member["ns"]
+            when 0
+              articles[member["title"]] ||= member["pageid"]
+              count += 1
+            when 14
+              next_level << { id: member["pageid"], title: member["title"] } if depth < @max_depth && visited.add?(member["pageid"])
+            end
           end
+          categories << { name: display_name(cat[:title]), id: cat[:id], depth: depth, article_count: count }
         end
-        return
+        level = next_level
+        depth += 1
       end
+      Listing.new(articles: articles, categories: categories, complete: true,
+                  started_at: started_at, finished_at: Time.now.utc)
+    rescue ListingError, *DumpManager::NETWORK_ERRORS => e
+      raise if e.is_a?(IncompleteListing)
 
-      pages = []
-      subcats = []
-      continue_token = nil
+      where = current ? display_name(current[:title]) : @category
+      @listing = Listing.new(articles: articles, categories: categories, complete: false,
+                             error: "#{where}: #{e.message}", started_at: started_at, finished_at: Time.now.utc)
+      raise IncompleteListing.new("the listing of #{where} could not be read in full: #{e.message}", @listing)
+    end
 
+    # The category as the wiki names it, with its page ID. A name given with
+    # a namespace prefix (in any language) is tried as written first.
+    def resolve_root
+      candidates = []
+      candidates << @requested if @requested.include?(":")
+      candidates << "Category:#{@category}"
+      candidates.uniq.each do |title|
+        query = api_get(action: "query", titles: title)["query"]
+        pages = query.is_a?(Hash) ? query["pages"] : nil
+        raise ListingError, "unexpected response for #{title}" unless pages.is_a?(Array)
+
+        page = pages.first
+        return { id: page["pageid"], title: page["title"] } if page && page["ns"] == 14 && page["pageid"].is_a?(Integer)
+      end
+      nil
+    end
+
+    # Yield every member of a category, page by page through all continuation
+    def list_members(page_id)
+      continuation = {}
+      seen = Set.new
       loop do
-        response = api_request(category_name, continue_token)
-        break unless response
-
-        categorymembers = response.dig("query", "categorymembers") || []
-        categorymembers.each do |member|
-          case member["ns"]
-          when 0
-            pages << member["title"]
-          when 14
-            subcats << member["title"].sub(/^Category:/, "")
-          end
+        response = api_get(action: "query", list: "categorymembers", cmpageid: page_id, cmtype: "page|subcat",
+                           cmprop: "ids|title", cmlimit: MAX_LIMIT, **continuation)
+        query = response["query"]
+        list = query.is_a?(Hash) ? query["categorymembers"] : nil
+        raise ListingError, "unexpected response for category #{page_id}" unless list.is_a?(Array)
+        unless list.all? { |m| m.is_a?(Hash) && m["pageid"].is_a?(Integer) && m["ns"].is_a?(Integer) && m["title"].is_a?(String) }
+          raise ListingError, "malformed members of category #{page_id}"
         end
 
-        continue_token = response.dig("continue", "cmcontinue")
-        break unless continue_token
+        list.each { |member| yield member }
+        following = response["continue"]
+        break if following.nil?
+        unless following.is_a?(Hash) && following.any? && following.all? { |k, v| k.is_a?(String) && v.is_a?(String) }
+          raise ListingError, "malformed continuation for category #{page_id}"
+        end
+        raise ListingError, "the listing of category #{page_id} does not advance" unless seen.add?(following.to_a.sort)
 
+        continuation = following.transform_keys(&:to_sym)
         sleep(RATE_LIMIT_DELAY)
       end
-
-      save_to_cache(category_name, { pages: pages, subcats: subcats })
-
-      results << { name: category_name, article_count: pages.size }
-
-      if current_depth < @max_depth
-        subcats.each do |subcat|
-          fetch_category_stats(subcat, current_depth + 1, results)
-        end
-      end
     end
 
-    def fetch_category_members(category_name, current_depth)
-      return if @visited_categories.include?(category_name)
-      @visited_categories << category_name
-
-      cached = load_from_cache(category_name)
-      if cached
-        @articles.concat(cached[:pages] || [])
-        if current_depth < @max_depth
-          (cached[:subcats] || []).each do |subcat|
-            fetch_category_members(subcat, current_depth + 1)
-          end
-        end
-        return
-      end
-
-      pages = []
-      subcats = []
-      continue_token = nil
-
-      loop do
-        response = api_request(category_name, continue_token)
-        break unless response
-
-        categorymembers = response.dig("query", "categorymembers") || []
-        categorymembers.each do |member|
-          case member["ns"]
-          when 0
-            pages << member["title"]
-          when 14
-            subcats << member["title"].sub(/^Category:/, "")
-          end
-        end
-
-        continue_token = response.dig("continue", "cmcontinue")
-        break unless continue_token
-
-        sleep(RATE_LIMIT_DELAY)
-      end
-
-      save_to_cache(category_name, { pages: pages, subcats: subcats })
-
-      @articles.concat(pages)
-
-      if current_depth < @max_depth
-        subcats.each do |subcat|
-          fetch_category_members(subcat, current_depth + 1)
-        end
-      end
-    end
-
-    def api_request(category_name, continue_token = nil)
+    # GET the API; a failure is an error, never an empty result
+    def api_get(params)
       uri = URI(format(API_ENDPOINT, @lang))
-      params = {
-        action: "query",
-        list: "categorymembers",
-        cmtitle: "Category:#{category_name}",
-        cmtype: "page|subcat",
-        cmlimit: MAX_LIMIT,
-        format: "json"
-      }
-      params[:cmcontinue] = continue_token if continue_token
-      uri.query = URI.encode_www_form(params)
-
+      uri.query = URI.encode_www_form(params.merge(format: "json", formatversion: 2))
       attempts = 0
       begin
         attempts += 1
@@ -1433,13 +1501,17 @@ module Wp2txt
         http.open_timeout = DEFAULT_HTTP_TIMEOUT
         http.read_timeout = DEFAULT_HTTP_TIMEOUT
         http.verify_mode = OpenSSL::SSL::VERIFY_PEER
+        response = http.request(Net::HTTP::Get.new(uri))
+        code = response.code.to_i
+        raise DumpManager::TransientFetchError, "#{response.code} #{response.message}" if code >= 500 || code == 429
+        raise ListingError, "#{response.code} #{response.message}" unless response.is_a?(Net::HTTPSuccess)
 
-        request = Net::HTTP::Get.new(uri)
-        response = http.request(request)
-        return nil unless response.is_a?(Net::HTTPSuccess)
+        body = JSON.parse(response.body)
+        raise ListingError, "unexpected response" unless body.is_a?(Hash)
+        raise ListingError, body["error"].is_a?(Hash) ? body["error"]["info"].to_s : body["error"].to_s if body.key?("error")
 
-        JSON.parse(response.body)
-      rescue Net::OpenTimeout, Net::ReadTimeout, SocketError, Errno::ECONNRESET,
+        body
+      rescue DumpManager::TransientFetchError, Net::OpenTimeout, Net::ReadTimeout, SocketError, Errno::ECONNRESET,
              Errno::ECONNREFUSED, Errno::EHOSTUNREACH, OpenSSL::SSL::SSLError => e
         if attempts <= MAX_HTTP_RETRIES
           delay = 2**attempts
@@ -1447,26 +1519,15 @@ module Wp2txt
           sleep delay
           retry
         end
-        warn "  API request failed after #{attempts} attempts for category '#{category_name}': #{e.message}"
-        nil
+        raise ListingError, e.message
       rescue JSON::ParserError => e
-        warn "  Invalid JSON response for category '#{category_name}': #{e.message}"
-        nil
+        raise ListingError, "invalid JSON: #{e.message}"
       end
     end
 
-    def load_from_cache(category_name)
-      return nil unless cache
-
-      cache.get(category_name)
-    end
-
-    def save_to_cache(category_name, members)
-      return unless cache
-
-      pages = members[:pages] || members["pages"] || []
-      subcats = members[:subcats] || members["subcats"] || []
-      cache.save(category_name, pages, subcats)
+    # A category title without its namespace prefix, for display
+    def display_name(title)
+      title.to_s.split(":", 2).last
     end
   end
 end

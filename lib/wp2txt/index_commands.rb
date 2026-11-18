@@ -251,11 +251,7 @@ module Wp2txt
     # metadata index. Version pinning: the langlinks file must carry the same
     # dump date as the built index (enforced by LanglinksImporter, no override)
     def run_import_langlinks(opts)
-      manager = DumpManager.new(
-        opts[:lang],
-        cache_dir: opts[:cache_dir],
-        dump_expiry_days: CLI.config.dump_expiry_days
-      )
+      manager = dump_manager(opts)
       multistream = manager.cached_multistream_path
       unless File.exist?(multistream)
         print_error("No cached dump found for '#{opts[:lang]}'.")
@@ -393,8 +389,7 @@ module Wp2txt
     # The metadata index of the cached dump for --lang, or nil with an error printed
     # @return [Array(String, String, DumpManager)] [db_path, dump_date, manager]
     def built_index_for(opts)
-      manager = DumpManager.new(opts[:lang], cache_dir: opts[:cache_dir],
-                                             dump_expiry_days: CLI.config.dump_expiry_days)
+      manager = dump_manager(opts)
       multistream = manager.cached_multistream_path
       unless File.exist?(multistream)
         print_error("No cached dump found for '#{opts[:lang]}'.")
@@ -469,26 +464,34 @@ module Wp2txt
       print_info("Size", format_size(stats[:db_size]))
     end
 
+    # The dump manager for --lang, honoring --dump-date and --update-cache
+    def dump_manager(opts)
+      DumpManager.new(opts[:lang], cache_dir: opts[:cache_dir], dump_expiry_days: CLI.config.dump_expiry_days,
+                                   dump_date: opts[:dump_date], update: opts[:update_cache])
+    end
+
     # Resolve [multistream_path, index_path] from --lang (cached dump) or --input.
     # Returns [nil, nil] after printing an error when files cannot be located.
     def resolve_dump_paths(opts, download: false)
       if opts[:lang]
-        manager = DumpManager.new(
-          opts[:lang],
-          cache_dir: opts[:cache_dir],
-          dump_expiry_days: CLI.config.dump_expiry_days
-        )
+        manager = dump_manager(opts)
         multistream = manager.cached_multistream_path
         index = manager.cached_index_path
-        unless File.exist?(multistream) && File.exist?(index)
-          unless download
-            print_error("No cached dump found for '#{opts[:lang]}'.")
-            print_info_message("Download and index it with: wp2txt --build-index -L #{opts[:lang]}")
-            return [nil, nil]
-          end
-          print_header("Downloading dump files for '#{opts[:lang]}'")
+        if download
+          # Fetches what is missing, and checks (or replaces) what is cached
+          print_header("Dump files for '#{opts[:lang]}' (#{manager.latest_dump_date})")
           manager.download_index
           manager.download_multistream
+          # The shared names the indexes are built from must name this version's files
+          manager.align_cached_names!
+        elsif !(File.exist?(multistream) && File.exist?(index))
+          print_error("No cached dump found for '#{opts[:lang]}'.")
+          print_info_message("Download and index it with: wp2txt --build-index -L #{opts[:lang]}")
+          return [nil, nil]
+        elsif (mismatched = manager.mismatched_cached_files).any?
+          print_error("Cached files do not match dump version #{manager.latest_dump_date}: #{mismatched.join(', ')}")
+          print_info_message("Fetch them again with: wp2txt --build-index -L #{opts[:lang]}")
+          return [nil, nil]
         end
         [multistream, index]
       else

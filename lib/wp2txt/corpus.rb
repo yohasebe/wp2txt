@@ -38,27 +38,6 @@ module Wp2txt
       show_matched_sections: false
     }.freeze
 
-    # Duck-typed replacement for MultistreamIndex that resolves titles through
-    # the IndexCache SQLite file on demand, avoiding loading millions of index
-    # entries into memory (important for long-lived server processes).
-    class LazyTitleIndex
-      def initialize(index_cache)
-        @cache = index_cache
-      end
-
-      def find_by_title(title)
-        @cache.find_by_titles([title])[title]
-      end
-
-      def stream_offset_for(title)
-        find_by_title(title)&.fetch(:offset, nil)
-      end
-
-      def stream_offsets
-        @stream_offsets ||= @cache.stream_offsets
-      end
-    end
-
     attr_reader :multistream_path, :index_path, :metadata
 
     def initialize(multistream_path:, index_path:, cache_dir: nil)
@@ -584,6 +563,7 @@ module Wp2txt
     end
 
     def close
+      @reader&.close
       close_read_connections
     end
 

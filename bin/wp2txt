@@ -779,13 +779,13 @@ class WpApp
       return extract_category_articles(opts)
     end
 
-    if opts[:articles] && opts[:lang]
+    if (opts[:articles] || opts[:articles_file]) && opts[:lang]
       # Article extraction mode
       return extract_specific_articles(opts)
     end
 
     input_path = if opts[:lang]
-                   download_dump(opts[:lang], opts[:cache_dir])
+                   download_dump(opts[:lang], opts[:cache_dir], dump_date: opts[:dump_date], update: opts[:update_cache])
                  else
                    opts[:input]
                  end
@@ -922,7 +922,7 @@ class WpApp
   end
 
   # Download dump for a language
-  def download_dump(lang, cache_dir)
+  def download_dump(lang, cache_dir, dump_date: nil, update: false)
     app_config = Wp2txt::CLI.config
 
     print_mode_banner("Auto-Download", {
@@ -933,7 +933,9 @@ class WpApp
     manager = Wp2txt::DumpManager.new(
       lang,
       cache_dir: cache_dir,
-      dump_expiry_days: app_config.dump_expiry_days
+      dump_expiry_days: app_config.dump_expiry_days,
+      dump_date: dump_date,
+      update: update
     )
 
     # Check for latest dump
@@ -963,5 +965,12 @@ Signal.trap("INT") do
 end
 
 # Create new instance and run with proper exit code
-exit_code = WpApp.new.run
+app = WpApp.new
+exit_code = begin
+  app.run
+rescue Wp2txt::NetworkError, Wp2txt::SnapshotError => e
+  # The dump version could not be chosen or a file of it could not be fetched
+  app.print_error(e.message)
+  Wp2txt::CliUI::EXIT_ERROR
+end
 exit(exit_code || Wp2txt::CliUI::EXIT_SUCCESS)

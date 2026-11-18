@@ -120,8 +120,8 @@ RSpec.describe "output integrity" do
       index = Wp2txt::MultistreamIndex.new(index_path, use_cache: false, target_titles: ["Film A"],
                                                        show_progress: false)
       expect(index.early_terminated?).to be(true)
-      expect(index.stream_offsets).to eq([0])
-      second_stream = File.readlines(index_path).map { |line| line.split(":").first.to_i }.uniq[1]
+      first_stream, second_stream = File.readlines(index_path).map { |line| line.split(":").first.to_i }.uniq
+      expect(index.stream_offsets).to eq([first_stream])
       expect(index.stream_end_offset).to eq(second_stream)
     end
 
@@ -144,45 +144,45 @@ RSpec.describe "output integrity" do
       expect { reader.extract_article("Film A") }.to raise_error(Wp2txt::Error, /cannot locate the end/)
     end
 
-    describe "downloading" do
+    describe "choosing the ranges to fetch" do
       let(:extractor) { Object.new.extend(Wp2txt::Extractor) }
-      let(:manager) { instance_double(Wp2txt::DumpManager) }
+      let(:snapshot) { instance_double(Wp2txt::DumpSnapshot, dump_file: Wp2txt::DumpSnapshot::FileInfo.new(size: 10_000)) }
+      let(:manager) { instance_double(Wp2txt::DumpManager, verified_full_dump: nil, snapshot: snapshot) }
 
       def stream_starts(index_path)
         File.readlines(index_path).map { |line| line.split(":").first.to_i }.uniq
       end
 
-      def download_for(index_path, title, **index_opts)
+      def source_for(index_path, title, **index_opts)
         index = Wp2txt::MultistreamIndex.new(index_path, use_cache: false, show_progress: false, **index_opts)
-        extractor.send(:download_partial_streams, manager, index, [index.find_by_title(title)[:offset]])
+        extractor.stream_source(manager, index, [index.find_by_title(title)[:offset]])
       end
 
-      it "fetches the dump only up to the end of that stream" do
+      it "fetches only the range holding the article after an early index stop" do
         _dump, index_path = create_fixture(@dir)
-        expect(manager).to receive(:download_multistream)
-          .with(max_streams: 1, end_offset: stream_starts(index_path)[1], force: false)
-        download_for(index_path, "Film A", target_titles: ["Film A"])
+        first, second = stream_starts(index_path)
+        expect(manager).to receive(:fetch_streams).with([[first, second]])
+        source_for(index_path, "Film A", target_titles: ["Film A"])
       end
 
       it "fetches the same range when the whole index was read" do
         _dump, index_path = create_fixture(@dir)
-        expect(manager).to receive(:download_multistream)
-          .with(max_streams: 1, end_offset: stream_starts(index_path)[1], force: false)
-        download_for(index_path, "Film A")
+        first, second = stream_starts(index_path)
+        expect(manager).to receive(:fetch_streams).with([[first, second]])
+        source_for(index_path, "Film A")
       end
 
-      it "fetches the whole dump only when the article is in its last stream" do
+      it "fetches the last range up to the end of the dump file" do
         _dump, index_path = create_fixture(@dir)
-        expect(manager).to receive(:download_multistream).with(force: false)
-        download_for(index_path, "Category:Films", target_titles: ["Category:Films"])
+        expect(manager).to receive(:fetch_streams).with([[stream_starts(index_path)[1], 10_000]])
+        source_for(index_path, "Category:Films", target_titles: ["Category:Films"])
       end
 
-      it "requests that byte range without reading the index again" do
-        manager = Wp2txt::DumpManager.new(:test, cache_dir: @dir)
-        expect(manager).not_to receive(:download_index)
-        expect(manager).to receive(:download_file_range)
-          .with(manager.send(:multistream_url), manager.cached_partial_multistream_path(1), 0, 999)
-        manager.download_multistream(max_streams: 1, end_offset: 1000)
+      it "reads the cached whole dump instead when it is known to be complete" do
+        dump, index_path = create_fixture(@dir)
+        allow(manager).to receive(:verified_full_dump).and_return(dump)
+        expect(manager).not_to receive(:fetch_streams)
+        expect(source_for(index_path, "Film A")).to eq(dump)
       end
     end
   end
