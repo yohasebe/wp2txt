@@ -412,7 +412,6 @@ This creates `~/.wp2txt/config.yml`:
 ```yaml
 cache:
   dump_expiry_days: 30      # Days before dumps are stale (1-365)
-  category_expiry_days: 7   # Category cache expiry (1-90)
   directory: ~/.wp2txt/cache
 
 defaults:

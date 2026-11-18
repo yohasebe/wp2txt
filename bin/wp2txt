@@ -915,7 +915,6 @@ class WpApp
     puts
     puts pastel.dim("Available settings:")
     print_list_item("cache.dump_expiry_days - Days before dump cache expires (default: 30)")
-    print_list_item("cache.category_expiry_days - Days before category cache expires (default: 7)")
     print_list_item("cache.directory - Cache directory location")
     print_list_item("defaults.format - Default output format (text/json)")
     print_list_item("defaults.depth - Default subcategory recursion depth")

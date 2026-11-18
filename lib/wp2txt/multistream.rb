@@ -16,7 +16,6 @@ require_relative "dump_snapshot"
 require_relative "stream_store"
 require_relative "site_info"
 require_relative "index_cache"
-require_relative "category_cache"
 
 module Wp2txt
   # Maximum number of retries for transient network errors

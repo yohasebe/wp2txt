@@ -61,9 +61,9 @@ RSpec.configure do |config|
 
   # Per-example wall-clock guard. The suite deliberately exercises runaway
   # queries and forked workers; an interrupted or wedged example must not turn
-  # into a process spinning at 100% CPU for days (observed 2026-07-24).
-  # Slowest legitimate example is ~14s, so 120s is pure headroom. Override with
-  # WP2TXT_SPEC_TIMEOUT=0 to disable, or tag an example :no_timeout.
+  # into a process spinning at full CPU indefinitely. The limit is far above
+  # what any example needs. Override with WP2TXT_SPEC_TIMEOUT=0 to disable,
+  # or tag an example :no_timeout.
   spec_timeout = (ENV["WP2TXT_SPEC_TIMEOUT"] || 120).to_i
   if spec_timeout.positive?
     require "timeout"

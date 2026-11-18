@@ -52,7 +52,6 @@ WP2TXTはWikipediaダンプを処理するためにストリーミングアー�
 | クラス | ファイル | 目的 |
 |--------|----------|------|
 | `GlobalDataCache` | `lib/wp2txt/global_data_cache.rb` | パース済みJSONデータファイルのSQLiteキャッシュ |
-| `CategoryCache` | `lib/wp2txt/category_cache.rb` | Wikipediaカテゴリ階層のSQLiteキャッシュ |
 | `IndexCache` | `lib/wp2txt/index_cache.rb` | マルチストリームインデックスエントリのSQLiteキャッシュ |
 
 ### 要素タイプ
@@ -139,28 +138,6 @@ Wp2txt::GlobalDataCache.stats      # キャッシュ統計を取得
 
 キャッシュ検証：ソースファイルの変更時刻とサイズをチェックします。ソースファイルが変更されると自動的にキャッシュは無効化されます。
 
-### CategoryCache
-
-Wikipedia APIからのカテゴリ階層をキャッシュし、カテゴリベースの記事抽出を高速化：
-
-```ruby
-cache = Wp2txt::CategoryCache.new("en", cache_dir: "/path/to/cache")
-
-# カテゴリデータを保存
-cache.save("カテゴリ名", ["記事1", "記事2"], ["サブカテゴリ1"])
-
-# カテゴリデータを取得
-data = cache.get("カテゴリ名")  # { pages: [...], subcats: [...] }
-
-# カテゴリツリー内のすべてのページを取得
-pages = cache.get_all_pages("ルートカテゴリ", max_depth: 2)
-
-# 統計とメンテナンス
-cache.stats              # キャッシュ統計
-cache.cleanup_expired!   # 古いエントリを削除
-cache.clear!             # すべてクリア
-```
-
 ### IndexCache
 
 パース済みマルチストリームインデックスエントリをキャッシュし、記事の高速検索を実現：
@@ -186,8 +163,6 @@ results = cache.find_by_titles(["記事1", "記事2"])
 ```
 ~/.wp2txt/cache/
 ├── global_data.sqlite3           # GlobalDataCache
-├── categories_en.sqlite3         # CategoryCache（英語）
-├── categories_ja.sqlite3         # CategoryCache（日本語）
 └── enwiki_*_index.sqlite3        # IndexCache（ダンプファイルごと）
 ```
 

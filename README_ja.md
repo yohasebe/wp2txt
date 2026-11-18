@@ -356,7 +356,6 @@ QID・並べ替えの鍵がなければ `null`、曖昧さ回避の印がなけ�
 ```yaml
 cache:
   dump_expiry_days: 30      # ダンプが古いと見なされるまでの日数（1-365）
-  category_expiry_days: 7   # カテゴリキャッシュの有効期限（1-90）
   directory: ~/.wp2txt/cache
 
 defaults:

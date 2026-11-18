@@ -14,31 +14,27 @@ module Wp2txt
 
     # Validation ranges
     DUMP_EXPIRY_RANGE = (1..365)
-    CATEGORY_EXPIRY_RANGE = (1..90)
     DEPTH_RANGE = (0..10)
     VALID_FORMATS = %w[text json].freeze
 
     # Default values
     DEFAULTS = {
       dump_expiry_days: 30,
-      category_expiry_days: 7,
       cache_directory: DEFAULT_CACHE_DIR,
       default_format: "text",
       default_depth: 0
     }.freeze
 
-    attr_reader :dump_expiry_days, :category_expiry_days, :cache_directory,
+    attr_reader :dump_expiry_days, :cache_directory,
                 :default_format, :default_depth
 
     def initialize(
       dump_expiry_days: DEFAULTS[:dump_expiry_days],
-      category_expiry_days: DEFAULTS[:category_expiry_days],
       cache_directory: DEFAULTS[:cache_directory],
       default_format: DEFAULTS[:default_format],
       default_depth: DEFAULTS[:default_depth]
     )
       @dump_expiry_days = clamp(dump_expiry_days.to_i, DUMP_EXPIRY_RANGE)
-      @category_expiry_days = clamp(category_expiry_days.to_i, CATEGORY_EXPIRY_RANGE)
       @cache_directory = cache_directory.to_s.empty? ? DEFAULT_CACHE_DIR : cache_directory.to_s
       @default_format = validate_format(default_format.to_s)
       @default_depth = clamp(default_depth.to_i, DEPTH_RANGE)
@@ -68,7 +64,6 @@ module Wp2txt
 
       new(
         dump_expiry_days: cache[:dump_expiry_days] || DEFAULTS[:dump_expiry_days],
-        category_expiry_days: cache[:category_expiry_days] || DEFAULTS[:category_expiry_days],
         cache_directory: cache[:directory] || DEFAULTS[:cache_directory],
         default_format: defaults[:format] || DEFAULTS[:default_format],
         default_depth: defaults[:depth] || DEFAULTS[:default_depth]
@@ -108,7 +103,6 @@ module Wp2txt
       {
         cache: {
           dump_expiry_days: @dump_expiry_days,
-          category_expiry_days: @category_expiry_days,
           directory: @cache_directory
         },
         defaults: {
@@ -139,9 +133,6 @@ module Wp2txt
         cache:
           # Number of days before dump files are considered stale (1-365)
           dump_expiry_days: #{@dump_expiry_days}
-
-          # Number of days before category cache expires (1-90)
-          category_expiry_days: #{@category_expiry_days}
 
           # Cache directory for downloaded dumps
           directory: #{@cache_directory}

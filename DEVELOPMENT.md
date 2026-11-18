@@ -52,7 +52,6 @@ Input (bz2/xml) → StreamProcessor → Article Parser → OutputWriter → Outp
 | Class | File | Purpose |
 |-------|------|---------|
 | `GlobalDataCache` | `lib/wp2txt/global_data_cache.rb` | SQLite cache for parsed JSON data files |
-| `CategoryCache` | `lib/wp2txt/category_cache.rb` | SQLite cache for Wikipedia category hierarchy |
 | `IndexCache` | `lib/wp2txt/index_cache.rb` | SQLite cache for multistream index entries |
 
 ### Element Types
@@ -139,28 +138,6 @@ Wp2txt::GlobalDataCache.stats      # Get cache statistics
 
 Cache validation: Checks source file modification time and size. Cache is automatically invalidated when source files change.
 
-### CategoryCache
-
-Caches Wikipedia category hierarchy from API for faster category-based article extraction:
-
-```ruby
-cache = Wp2txt::CategoryCache.new("en", cache_dir: "/path/to/cache")
-
-# Save category data
-cache.save("Category Name", ["Article1", "Article2"], ["Subcategory1"])
-
-# Retrieve category data
-data = cache.get("Category Name")  # { pages: [...], subcats: [...] }
-
-# Get all pages in category tree
-pages = cache.get_all_pages("Root Category", max_depth: 2)
-
-# Statistics and maintenance
-cache.stats              # Cache statistics
-cache.cleanup_expired!   # Remove stale entries
-cache.clear!             # Clear all data
-```
-
 ### IndexCache
 
 Caches parsed multistream index entries for fast article lookup:
@@ -186,8 +163,6 @@ All caches are stored in `~/.wp2txt/cache/`:
 ```
 ~/.wp2txt/cache/
 ├── global_data.sqlite3           # GlobalDataCache
-├── categories_en.sqlite3         # CategoryCache (English)
-├── categories_ja.sqlite3         # CategoryCache (Japanese)
 └── enwiki_*_index.sqlite3        # IndexCache (per dump file)
 ```
 

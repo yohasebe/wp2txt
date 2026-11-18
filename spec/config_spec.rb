@@ -26,7 +26,6 @@ RSpec.describe Wp2txt::Config do
         config = described_class.load(config_path)
 
         expect(config.dump_expiry_days).to eq 30
-        expect(config.category_expiry_days).to eq 7
         expect(config.cache_directory).to eq Wp2txt::Config::DEFAULT_CACHE_DIR
         expect(config.default_format).to eq "text"
         expect(config.default_depth).to eq 0
@@ -38,7 +37,7 @@ RSpec.describe Wp2txt::Config do
         File.write(config_path, <<~YAML)
           cache:
             dump_expiry_days: 60
-            category_expiry_days: 14
+            category_expiry_days: 14  # a setting this version does not know is ignored
             directory: /custom/cache
           defaults:
             format: json
@@ -48,7 +47,6 @@ RSpec.describe Wp2txt::Config do
         config = described_class.load(config_path)
 
         expect(config.dump_expiry_days).to eq 60
-        expect(config.category_expiry_days).to eq 14
         expect(config.cache_directory).to eq "/custom/cache"
         expect(config.default_format).to eq "json"
         expect(config.default_depth).to eq 2
@@ -63,7 +61,6 @@ RSpec.describe Wp2txt::Config do
         config = described_class.load(config_path)
 
         expect(config.dump_expiry_days).to eq 45
-        expect(config.category_expiry_days).to eq 7  # default
         expect(config.default_format).to eq "text"   # default
       end
 
@@ -90,7 +87,6 @@ RSpec.describe Wp2txt::Config do
     it "writes configuration to file" do
       config = described_class.new(
         dump_expiry_days: 45,
-        category_expiry_days: 10,
         cache_directory: "/my/cache",
         default_format: "json",
         default_depth: 1
@@ -101,7 +97,6 @@ RSpec.describe Wp2txt::Config do
       expect(File.exist?(config_path)).to be true
       loaded = described_class.load(config_path)
       expect(loaded.dump_expiry_days).to eq 45
-      expect(loaded.category_expiry_days).to eq 10
       expect(loaded.cache_directory).to eq "/my/cache"
       expect(loaded.default_format).to eq "json"
       expect(loaded.default_depth).to eq 1
@@ -124,7 +119,7 @@ RSpec.describe Wp2txt::Config do
       expect(File.exist?(config_path)).to be true
       content = File.read(config_path)
       expect(content).to include("dump_expiry_days: 30")
-      expect(content).to include("category_expiry_days: 7")
+      expect(content).not_to include("category_expiry_days")
     end
 
     it "does not overwrite existing file" do
@@ -165,14 +160,6 @@ RSpec.describe Wp2txt::Config do
 
       config = described_class.new(dump_expiry_days: 400)
       expect(config.dump_expiry_days).to eq 365
-    end
-
-    it "clamps category_expiry_days to valid range" do
-      config = described_class.new(category_expiry_days: 0)
-      expect(config.category_expiry_days).to eq 1
-
-      config = described_class.new(category_expiry_days: 100)
-      expect(config.category_expiry_days).to eq 90
     end
 
     it "clamps default_depth to valid range" do
