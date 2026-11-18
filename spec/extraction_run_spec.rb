@@ -399,7 +399,8 @@ RSpec.describe Wp2txt::ExtractionRun do
     before do
       dump, index_path = create_fixture(@dir)
       snapshot = instance_double(Wp2txt::DumpSnapshot, to_h: { lang: "ja", date: "20260101", snapshot: "abc" },
-                                                       index_file: Wp2txt::DumpSnapshot::FileInfo.new(sha1: "a" * 40))
+                                                       index_file: Wp2txt::DumpSnapshot::FileInfo.new(sha1: "a" * 40),
+                                                       time: Time.utc(2026, 1, 1))
       manager = instance_double(Wp2txt::DumpManager, download_index: index_path, snapshot: snapshot, snapshot_origin: :checked,
                                                      verified_full_dump: dump, cached_multistream_path: dump,
                                                      site_info: Wp2txt::SiteInfo.parse(MultistreamFixture::FIXTURE_HEADER))

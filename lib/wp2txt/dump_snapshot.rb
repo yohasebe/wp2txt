@@ -75,5 +75,25 @@ module Wp2txt
     def to_h
       { lang: @lang, date: @date, snapshot: @id }
     end
+
+    # The dump's date as the moment templates count from (midnight UTC)
+    def time
+      DumpSnapshot.time_of(@date)
+    end
+
+    # @param date [String] YYYYMMDD
+    # @return [Time, nil]
+    def self.time_of(date)
+      m = date.to_s.match(/\A(\d{4})(\d{2})(\d{2})\z/)
+      m ? Time.utc(m[1].to_i, m[2].to_i, m[3].to_i) : nil
+    end
+
+    # The wiki language and dump date a Wikimedia dump file's name gives
+    # ("jawiki-20261101-pages-articles-multistream.xml.bz2" => ["ja", "20261101"])
+    # @return [Array(String, String), nil]
+    def self.name_info(path)
+      m = File.basename(path.to_s).match(/\A([a-z][a-z_-]*?)wiki-(\d{8})-/)
+      m && [m[1].tr("_", "-"), m[2]]
+    end
   end
 end

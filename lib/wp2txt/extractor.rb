@@ -481,6 +481,10 @@ module Wp2txt
       end
       # A redirect page extracted as itself says where it points
       config[:redirect] = true if opts[:no_follow_redirects]
+      # Templates are read as the wiki of the dump reads them, and count
+      # dates from the dump's date
+      config[:lang] = opts[:lang]&.to_s
+      config[:dump_date] = manager&.snapshot&.time
 
       # Page properties, when imported into the index of the full cached dump
       if format == :json && manager

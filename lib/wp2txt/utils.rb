@@ -119,9 +119,17 @@ module Wp2txt
     }
   }.freeze
 
+  # {{!}} and {{=}} stand for a literal "|" and "=" inside template
+  # arguments; they become those characters only once templates are expanded,
+  # so they are held as these placeholders until then
+  LITERAL_PIPE = ""
+  LITERAL_EQUALS = ""
+
   def format_wiki(text, config = {})
     # Work with a mutable copy to reduce intermediate string allocations
     result = +text.to_s
+    result.gsub!(/\{\{\s*!\s*\}\}/, LITERAL_PIPE)
+    result.gsub!(/\{\{\s*=\s*\}\}/, LITERAL_EQUALS)
 
     # Early exit: Skip expensive processing if no templates present
     has_templates = result.include?("{{")
@@ -150,7 +158,8 @@ module Wp2txt
     # This converts {{birth date|...}}, {{convert|...}}, etc. to readable text
     if config[:expand_templates] && result.include?("{{")
       template_expander = TemplateExpander.new(
-        reference_date: config[:dump_date]
+        reference_date: config[:dump_date],
+        lang: config[:lang]
       )
       result = template_expander.expand(result)
     end
@@ -164,6 +173,7 @@ module Wp2txt
 
     # Convert marker placeholders to final [MARKER] format
     result = finalize_markers(result)
+    result.tr!(LITERAL_PIPE + LITERAL_EQUALS, "|=")
     result
   end
 

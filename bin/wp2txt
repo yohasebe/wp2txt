@@ -826,6 +826,12 @@ class WpApp
     # Parse markers option
     config[:markers] = parse_markers_option(opts[:markers])
 
+    # Templates are read as the dump's wiki reads them, and count dates from
+    # the dump's date (from --lang, or a Wikimedia dump file's name)
+    lang, date = Wp2txt::DumpSnapshot.name_info(input_path)
+    config[:lang] = opts[:lang] || lang
+    config[:dump_date] = Wp2txt::DumpSnapshot.time_of(date)
+
     # Imported page properties ride along in JSON output;
     # loaded here, before any worker is forked, so workers share the table
     config[:page_properties] = load_page_properties(input_path, opts[:cache_dir]) if format == :json

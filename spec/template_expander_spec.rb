@@ -134,115 +134,23 @@ RSpec.describe Wp2txt::TemplateExpander do
   end
 
   describe "convert templates" do
-    describe "length conversions" do
-      it "converts km to mi" do
-        result = expander.expand("{{convert|100|km|mi}}")
-        expect(result).to match(/100 km \(6[0-9](\.[0-9])? mi\)/)
-      end
-
-      it "converts mi to km" do
-        result = expander.expand("{{convert|100|mi|km}}")
-        expect(result).to match(/100 mi \(16[0-9](\.[0-9])? km\)/)
-      end
-
-      it "converts m to ft" do
-        result = expander.expand("{{convert|100|m|ft}}")
-        expect(result).to match(/100 m \(32[0-9](\.[0-9])? ft\)/)
-      end
-
-      it "converts ft to m" do
-        result = expander.expand("{{convert|100|ft|m}}")
-        expect(result).to match(/100 ft \(30(\.[0-9])? m\)/)
-      end
-
-      it "converts cm to in" do
-        result = expander.expand("{{convert|100|cm|in}}")
-        expect(result).to match(/100 cm \(39(\.[0-9])? in\)/)
-      end
-
-      it "converts in to cm" do
-        result = expander.expand("{{convert|10|in|cm}}")
-        expect(result).to match(/10 in \(25(\.[0-9])? cm\)/)
-      end
-    end
-
-    describe "weight conversions" do
-      it "converts kg to lb" do
-        result = expander.expand("{{convert|100|kg|lb}}")
-        expect(result).to match(/100 kg \(22[0-9](\.[0-9])? lb\)/)
-      end
-
-      it "converts lb to kg" do
-        result = expander.expand("{{convert|100|lb|kg}}")
-        expect(result).to match(/100 lb \(4[0-9](\.[0-9])? kg\)/)
-      end
-
-      it "converts g to oz" do
-        result = expander.expand("{{convert|100|g|oz}}")
-        expect(result).to match(/100 g \(3\.[0-9] oz\)/)
-      end
-    end
-
-    describe "temperature conversions" do
-      it "converts °C to °F" do
-        expect(expander.expand("{{convert|0|°C|°F}}")).to eq("0 °C (32 °F)")
-      end
-
-      it "converts C to F (without degree symbol)" do
-        expect(expander.expand("{{convert|100|C|F}}")).to eq("100 °C (212 °F)")
-      end
-
-      it "converts °F to °C" do
-        expect(expander.expand("{{convert|32|°F|°C}}")).to eq("32 °F (0 °C)")
-      end
-
-      it "converts F to C (without degree symbol)" do
-        expect(expander.expand("{{convert|212|F|C}}")).to eq("212 °F (100 °C)")
-      end
-    end
-
-    describe "area conversions" do
-      it "converts km2 to sqmi" do
-        result = expander.expand("{{convert|100|km2|sqmi}}")
-        expect(result).to match(/100 km² \(3[0-9](\.[0-9])? sq mi\)/)
-      end
-
-      it "converts sqmi to km2" do
-        result = expander.expand("{{convert|100|sqmi|km2}}")
-        expect(result).to match(/100 sq mi \(25[0-9](\.[0-9])? km²\)/)
-      end
-
-      it "converts ha to acre" do
-        result = expander.expand("{{convert|100|ha|acre}}")
-        expect(result).to match(/100 ha \(24[0-9](\.[0-9])? acres\)/)
-      end
-    end
-
-    describe "speed conversions" do
-      it "converts km/h to mph" do
-        result = expander.expand("{{convert|100|km/h|mph}}")
-        expect(result).to match(/100 km\/h \(6[0-9](\.[0-9])? mph\)/)
-      end
-
-      it "converts mph to km/h" do
-        result = expander.expand("{{convert|60|mph|km/h}}")
-        expect(result).to match(/60 mph \(9[0-9](\.[0-9])? km\/h\)/)
-      end
-    end
-
-    describe "edge cases" do
-      it "handles decimal values" do
-        result = expander.expand("{{convert|3.5|km|mi}}")
-        expect(result).to match(/3\.5 km \(2\.[0-9] mi\)/)
-      end
-
-      it "handles unknown units gracefully" do
-        expect(expander.expand("{{convert|100|foo|bar}}")).to eq("100 foo")
-      end
-
-      it "handles abbr=on parameter" do
-        result = expander.expand("{{convert|100|km|mi|abbr=on}}")
-        expect(result).to match(/100 km \(6[0-9](\.[0-9])? mi\)/)
+    # The template computes the conversion; the values and unit as written are kept
+    {
+      "{{convert|100|km|mi}}" => "100 km",
+      "{{convert|3.5|km|mi}}" => "3.5 km",
+      "{{convert|0|°C|°F}}" => "0 °C",
+      "{{convert|100|C|F}}" => "100 °C",
+      "{{convert|100|km2|sqmi}}" => "100 km²",
+      "{{convert|60|mph|km/h|abbr=on}}" => "60 mph",
+      "{{convert|100|foo|bar}}" => "100 foo",
+      "{{convert|5|-|10|mi|km}}" => "5–10 mi",
+      "{{convert|16|to|17|cm|in}}" => "16 to 17 cm",
+      "{{convert|2|x|4|m|ft}}" => "2 × 4 m",
+      "{{cvt|1=12|2=kg}}" => "12 kg",
+      "{{convert|1,200}}" => "1,200"
+    }.each do |call, written|
+      it "renders #{call} as #{written}" do
+        expect(expander.expand(call)).to eq(written)
       end
     end
   end
@@ -465,8 +373,7 @@ RSpec.describe Wp2txt::TemplateExpander do
     it "expands convert templates" do
       input = "The mountain is {{convert|8848|m|ft}} tall."
       result = format_wiki(input, title: "Test", expand_templates: true)
-      expect(result).to include("8848 m")
-      expect(result).to include("ft")
+      expect(result).to eq("The mountain is 8848 m tall.")
     end
   end
 end

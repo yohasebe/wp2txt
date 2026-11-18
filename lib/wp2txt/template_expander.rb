@@ -1,5 +1,7 @@
 # frozen_string_literal: true
 
+require_relative "template_args"
+
 module Wp2txt
   # Expands common MediaWiki templates to their text representation
   # Handles date templates, convert templates, and other common patterns
@@ -9,48 +11,10 @@ module Wp2txt
       July August September October November December
     ].freeze
 
-    # Unit conversion factors
-    CONVERSIONS = {
-      # Length
-      ["km", "mi"] => 0.621371,
-      ["mi", "km"] => 1.60934,
-      ["m", "ft"] => 3.28084,
-      ["ft", "m"] => 0.3048,
-      ["cm", "in"] => 0.393701,
-      ["in", "cm"] => 2.54,
-      ["mm", "in"] => 0.0393701,
-      ["in", "mm"] => 25.4,
-      ["yd", "m"] => 0.9144,
-      ["m", "yd"] => 1.09361,
-      # Weight
-      ["kg", "lb"] => 2.20462,
-      ["lb", "kg"] => 0.453592,
-      ["g", "oz"] => 0.035274,
-      ["oz", "g"] => 28.3495,
-      ["t", "lb"] => 2204.62,
-      ["lb", "t"] => 0.000453592,
-      # Temperature (special handling)
-      ["C", "F"] => :celsius_to_fahrenheit,
-      ["°C", "°F"] => :celsius_to_fahrenheit,
-      ["F", "C"] => :fahrenheit_to_celsius,
-      ["°F", "°C"] => :fahrenheit_to_celsius,
-      # Area
-      ["km2", "sqmi"] => 0.386102,
-      ["sqmi", "km2"] => 2.58999,
-      ["ha", "acre"] => 2.47105,
-      ["acre", "ha"] => 0.404686,
-      ["m2", "sqft"] => 10.7639,
-      ["sqft", "m2"] => 0.092903,
-      # Speed
-      ["km/h", "mph"] => 0.621371,
-      ["mph", "km/h"] => 1.60934,
-      ["m/s", "km/h"] => 3.6,
-      ["km/h", "m/s"] => 0.277778,
-      # Volume
-      ["l", "gal"] => 0.264172,
-      ["gal", "l"] => 3.78541,
-      ["ml", "floz"] => 0.033814,
-      ["floz", "ml"] => 29.5735
+    # Words {{convert}} takes between the values of a range (5|-|10, 16|to|17)
+    CONVERT_RANGE_WORDS = {
+      "-" => "–", "–" => "–", "to" => "to", "to(-)" => "to", "and" => "and", "and(-)" => "and",
+      "or" => "or", "x" => "×", "by" => "by", "+/-" => "±", "±" => "±", "+" => "+", "~" => "~"
     }.freeze
 
     # Unit display names
@@ -87,9 +51,13 @@ module Wp2txt
       "floz" => "fl oz"
     }.freeze
 
-    def initialize(reference_date: nil, preserve_unknown: false)
+    # @param reference_date [Time, nil] "now" for templates that count from
+    #   today (ages): the dump's date, so a dump always gives the same text
+    # @param lang [String, nil] the wiki's language code
+    def initialize(reference_date: nil, preserve_unknown: false, lang: nil)
       @reference_date = reference_date || Time.now
       @preserve_unknown = preserve_unknown
+      @lang = lang&.to_s
     end
 
     # Main expansion method
@@ -313,31 +281,7 @@ module Wp2txt
     end
 
     def parse_template_params(parts)
-      params = { positional: [] }
-
-      parts.each do |part|
-        # Check for named parameter (key=value)
-        # Only treat as named parameter if:
-        # 1. Contains '='
-        # 2. The key part looks like a valid parameter name (alphanumeric/underscore only)
-        # 3. Key doesn't contain HTML tags or other special chars
-        if part.include?("=")
-          key, value = part.split("=", 2)
-          key_stripped = key.strip
-          # Valid param name: only letters, digits, underscore, space
-          # Should NOT contain < > { } or other markup
-          if key_stripped.match?(/\A[\w\s]+\z/) && !key_stripped.match?(/[<>{}\[\]]/)
-            params[key_stripped.downcase] = value&.strip
-          else
-            # Treat as positional if key doesn't look valid
-            params[:positional] << part.strip
-          end
-        else
-          params[:positional] << part.strip
-        end
-      end
-
-      params
+      TemplateArgs.parse(parts).to_params
     end
 
     # Date formatting methods
@@ -546,59 +490,26 @@ module Wp2txt
 
     # Convert template
 
+    # {{convert}}: the values and the unit as written. The converted figures
+    # are computed by the template, and not reproduced.
     def expand_convert(params)
-      pos = params[:positional]
+      pos = params[:positional].map(&:strip)
       return "" if pos.empty?
 
-      value = pos[0].to_f
-      from_unit = pos[1]&.strip || ""
-      to_unit = pos[2]&.strip || ""
-
-      return "#{format_number(value)} #{from_unit}" if to_unit.empty?
-
-      # Normalize units
-      from_normalized = normalize_unit(from_unit)
-      to_normalized = normalize_unit(to_unit)
-
-      conversion = CONVERSIONS[[from_normalized, to_normalized]]
-
-      if conversion.nil?
-        "#{format_number(value)} #{UNIT_DISPLAY[from_normalized] || from_unit}"
-      elsif conversion.is_a?(Symbol)
-        # Special conversion (temperature)
-        converted = send(conversion, value)
-        from_display = UNIT_DISPLAY[from_normalized] || from_unit
-        to_display = UNIT_DISPLAY[to_normalized] || to_unit
-        "#{format_number(value)} #{from_display} (#{format_number(converted)} #{to_display})"
-      else
-        converted = value * conversion
-        from_display = UNIT_DISPLAY[from_normalized] || from_unit
-        to_display = UNIT_DISPLAY[to_normalized] || to_unit
-        "#{format_number(value)} #{from_display} (#{format_number(converted)} #{to_display})"
+      parts = [pos[0]]
+      i = 1
+      while (word = CONVERT_RANGE_WORDS[pos[i]]) && !pos[i + 1].to_s.empty?
+        parts << word << pos[i + 1]
+        i += 2
       end
+      text = parts.join(" ").gsub(" – ", "–")
+      unit = pos[i].to_s
+      unit.empty? ? text : "#{text} #{UNIT_DISPLAY[normalize_unit(unit)] || unit}"
     end
 
     def normalize_unit(unit)
       # Remove common variations
       unit.gsub(/\s+/, "")
-    end
-
-    def format_number(value)
-      # Format number, removing unnecessary decimals
-      rounded = value.round(1)
-      if rounded == rounded.to_i
-        rounded.to_i.to_s
-      else
-        format("%.1f", rounded)
-      end
-    end
-
-    def celsius_to_fahrenheit(c)
-      (c * 9.0 / 5.0 + 32).round
-    end
-
-    def fahrenheit_to_celsius(f)
-      ((f - 32) * 5.0 / 9.0).round
     end
 
     # Common template expansions
