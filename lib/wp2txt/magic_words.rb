@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
 require_relative "regex"
+require_relative "template_args"
 
 module Wp2txt
   # Expands MediaWiki magic words to their actual values
@@ -91,7 +92,10 @@ module Wp2txt
       Sunday Monday Tuesday Wednesday Thursday Friday Saturday
     ].freeze
 
-    def initialize(title, namespace: "", dump_date: nil)
+    # @param literal_equals [String, nil] put in place of "=" in a page name
+    # (see TemplateArgs.literal_equals)
+    def initialize(title, namespace: "", dump_date: nil, literal_equals: nil)
+      @literal_equals = literal_equals
       @title = title || ""
       @namespace = namespace || ""
       @dump_date = dump_date || Time.now
@@ -126,7 +130,7 @@ module Wp2txt
       text.gsub(/\{\{\s*([A-Z][A-Z0-9]*)\s*\}\}/i) do |match|
         word = $1.upcase
         if PAGE_CONTEXT_WORDS.key?(word)
-          expand_page_context(PAGE_CONTEXT_WORDS[word])
+          TemplateArgs.literal_equals(expand_page_context(PAGE_CONTEXT_WORDS[word]), @literal_equals)
         elsif DATETIME_WORDS.key?(word)
           expand_datetime(DATETIME_WORDS[word])
         else
@@ -233,35 +237,37 @@ module Wp2txt
       result = text.dup
 
       # Simple string case functions (no nesting issues)
-      result.gsub!(/\{\{\s*lc\s*:\s*([^}]*)\}\}/i) { $1.downcase }
-      result.gsub!(/\{\{\s*uc\s*:\s*([^}]*)\}\}/i) { $1.upcase }
+      # Each function reads its argument with "=" as written, and what it
+      # shows has its "=" held again (see TemplateArgs.literal_equals)
+      result.gsub!(/\{\{\s*lc\s*:\s*([^}]*)\}\}/i) { shown(plain($1).downcase) }
+      result.gsub!(/\{\{\s*uc\s*:\s*([^}]*)\}\}/i) { shown(plain($1).upcase) }
       result.gsub!(/\{\{\s*lcfirst\s*:\s*([^}]*)\}\}/i) do
-        s = $1
-        s.empty? ? s : s[0].downcase + s[1..]
+        s = plain($1)
+        shown(s.empty? ? s : s[0].downcase + s[1..])
       end
       result.gsub!(/\{\{\s*ucfirst\s*:\s*([^}]*)\}\}/i) do
-        s = $1
-        s.empty? ? s : s[0].upcase + s[1..]
+        s = plain($1)
+        shown(s.empty? ? s : s[0].upcase + s[1..])
       end
 
       # URL encoding
       result.gsub!(/\{\{\s*urlencode\s*:\s*([^}|]*?)(?:\s*\|\s*[^}]*)?\}\}/i) do
-        url_encode($1.strip)
+        url_encode(plain($1).strip)
       end
       result.gsub!(/\{\{\s*anchorencode\s*:\s*([^}]*)\}\}/i) do
-        anchor_encode($1.strip)
+        shown(anchor_encode(plain($1).strip))
       end
 
       # Padding functions: {{padleft:string|length|pad}}
       result.gsub!(/\{\{\s*padleft\s*:\s*([^}|]*)\s*\|\s*(\d+)(?:\s*\|\s*([^}]*))?\}\}/i) do
-        str, len, pad = $1, $2.to_i, ($3 || "0")
+        str, len, pad = plain($1), $2.to_i, ($3 || "0")
         pad = "0" if pad.empty?
-        str.rjust(len, pad)
+        shown(str.rjust(len, pad))
       end
       result.gsub!(/\{\{\s*padright\s*:\s*([^}|]*)\s*\|\s*(\d+)(?:\s*\|\s*([^}]*))?\}\}/i) do
-        str, len, pad = $1, $2.to_i, ($3 || "0")
+        str, len, pad = plain($1), $2.to_i, ($3 || "0")
         pad = "0" if pad.empty?
-        str.ljust(len, pad)
+        shown(str.ljust(len, pad))
       end
 
       # formatnum - format number with thousand separators
@@ -279,21 +285,30 @@ module Wp2txt
       end
 
       # plural, grammar, gender - just return first argument (proper handling would need language rules)
-      result.gsub!(/\{\{\s*plural\s*:\s*[^}|]*\s*\|\s*([^}|]*)[^}]*\}\}/i) { $1 }
-      result.gsub!(/\{\{\s*grammar\s*:\s*[^}|]*\s*\|\s*([^}|]*)[^}]*\}\}/i) { $1 }
-      result.gsub!(/\{\{\s*gender\s*:\s*[^}|]*\s*\|\s*([^}|]*)[^}]*\}\}/i) { $1 }
+      result.gsub!(/\{\{\s*plural\s*:\s*[^}|]*\s*\|\s*([^}|]*)[^}]*\}\}/i) { shown(plain($1)) }
+      result.gsub!(/\{\{\s*grammar\s*:\s*[^}|]*\s*\|\s*([^}|]*)[^}]*\}\}/i) { shown(plain($1)) }
+      result.gsub!(/\{\{\s*gender\s*:\s*[^}|]*\s*\|\s*([^}|]*)[^}]*\}\}/i) { shown(plain($1)) }
 
       # int - internationalization, just return the message name
-      result.gsub!(/\{\{\s*int\s*:\s*([^}|]*)[^}]*\}\}/i) { $1.strip }
+      result.gsub!(/\{\{\s*int\s*:\s*([^}|]*)[^}]*\}\}/i) { shown(plain($1).strip) }
 
       result
     end
 
     # Expand #titleparts parser function
     # {{#titleparts:pagename|number of segments|first segment}}
+    # Text with each "=" held as a placeholder given back as written
+    def plain(text)
+      @literal_equals ? text.tr(@literal_equals, "=") : text
+    end
+
+    def shown(text)
+      TemplateArgs.literal_equals(text, @literal_equals)
+    end
+
     def expand_titleparts(text)
       text.gsub(/\{\{\s*#titleparts\s*:\s*([^}|]+)(?:\s*\|\s*([^}|]*))?(?:\s*\|\s*([^}]*))?\}\}/i) do
-        pagename = $1.strip
+        pagename = plain($1.strip)
         num_segments = $2&.strip&.to_i
         first_segment = ($3&.strip&.to_i || 1)
 
@@ -301,15 +316,16 @@ module Wp2txt
         first_segment = 1 if first_segment < 1
         first_idx = first_segment - 1
 
-        if num_segments && num_segments > 0
-          parts[first_idx, num_segments]&.join("/") || ""
-        elsif num_segments && num_segments < 0
-          # Negative means "all but last N"
-          end_idx = parts.length + num_segments
-          end_idx > first_idx ? parts[first_idx...end_idx].join("/") : ""
-        else
-          parts[first_idx..]&.join("/") || ""
-        end
+        shown_parts = if num_segments && num_segments > 0
+                        parts[first_idx, num_segments]&.join("/") || ""
+                      elsif num_segments && num_segments < 0
+                        # Negative means "all but last N"
+                        end_idx = parts.length + num_segments
+                        end_idx > first_idx ? parts[first_idx...end_idx].join("/") : ""
+                      else
+                        parts[first_idx..]&.join("/") || ""
+                      end
+        shown(shown_parts)
       end
     end
 

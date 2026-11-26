@@ -2,13 +2,45 @@
 
 require_relative "spec_helper"
 require "webmock/rspec"
-require "tmpdir"
-require "fileutils"
+require "json"
 
+# Listing categories through a simulated MediaWiki API: categories are held
+# by page ID, members are served two per page with continuation, and any
+# request can be made to fail.
 RSpec.describe Wp2txt::CategoryFetcher do
-  let(:lang) { "en" }
-  let(:category) { "Japanese cities" }
-  let(:fetcher) { described_class.new(lang, category) }
+  # title => { id:, members: [[ns, title, pageid], ...] }
+  def wiki(categories)
+    @categories = categories
+    @failures = {}
+    @requests = []
+    stub_request(:get, /\w+\.wikipedia\.org\/w\/api\.php/).to_return do |request|
+      params = URI.decode_www_form(request.uri.query).to_h
+      @requests << params
+      failure = @failures[[params["cmpageid"]&.to_i, params["cmcontinue"]]]
+      next failure if failure
+
+      { status: 200, body: JSON.generate(answer(params)) }
+    end
+  end
+
+  def fail_at(page_id, continue_token = nil, response)
+    @failures[[page_id, continue_token]] = response
+  end
+
+  def answer(params)
+    if params["titles"]
+      cat = @categories[params["titles"]]
+      page = cat ? { "pageid" => cat[:id], "ns" => 14, "title" => params["titles"] } : { "ns" => 14, "title" => params["titles"], "missing" => true }
+      return { "query" => { "pages" => [page] } }
+    end
+
+    _, cat = @categories.find { |_, c| c[:id] == params["cmpageid"].to_i }
+    start = params["cmcontinue"].to_i
+    members = cat[:members].map { |ns, title, id| { "pageid" => id, "ns" => ns, "title" => title } }
+    body = { "batchcomplete" => true, "query" => { "categorymembers" => members[start, 2] || [] } }
+    body["continue"] = { "cmcontinue" => (start + 2).to_s, "continue" => "-||" } if start + 2 < members.size
+    body
+  end
 
   before do
     WebMock.enable!
@@ -16,489 +48,129 @@ RSpec.describe Wp2txt::CategoryFetcher do
   end
 
   after do
-    WebMock.disable!
+    WebMock.reset!
+    WebMock.allow_net_connect!
+  end
+
+  def fetcher(category, depth: 0, lang: "en")
+    described_class.new(lang, category, max_depth: depth).tap { |f| allow(f).to receive(:sleep) }
   end
 
   describe "#initialize" do
-    it "accepts language and category name" do
-      expect(fetcher.lang).to eq "en"
-      expect(fetcher.category).to eq "Japanese cities"
-    end
-
-    it "normalizes category name by removing Category: prefix" do
-      f = described_class.new("en", "Category:Test Category")
-      expect(f.category).to eq "Test Category"
-    end
-
-    it "handles lowercase category prefix" do
-      f = described_class.new("en", "category:Another Test")
-      expect(f.category).to eq "Another Test"
-    end
-
-    it "trims whitespace from category name" do
-      f = described_class.new("en", "  Test Category  ")
-      expect(f.category).to eq "Test Category"
-    end
-
-    it "defaults max_depth to 0" do
-      expect(fetcher.max_depth).to eq 0
-    end
-
-    it "accepts custom max_depth" do
-      f = described_class.new("ja", "Test", max_depth: 3)
-      expect(f.max_depth).to eq 3
+    it "keeps the category name without a Category: prefix" do
+      expect(described_class.new("en", "  category:Japanese cities ").category).to eq("Japanese cities")
+      expect(described_class.new("en", "Test").max_depth).to eq(0)
     end
   end
 
-  describe "#fetch_preview" do
-    it "returns statistics without full article list" do
-      stub_request(:get, /en\.wikipedia\.org/)
-        .to_return(
-          status: 200,
-          body: {
-            query: {
-              categorymembers: [
-                { ns: 0, title: "Tokyo" },
-                { ns: 0, title: "Osaka" },
-                { ns: 0, title: "Kyoto" }
-              ]
-            }
-          }.to_json
-        )
-
-      preview = fetcher.fetch_preview
-
-      expect(preview[:category]).to eq "Japanese cities"
-      expect(preview[:depth]).to eq 0
-      expect(preview[:total_articles]).to eq 3
-      expect(preview[:subcategories]).to be_an(Array)
+  describe "listing a category" do
+    it "lists every article through all continuation, with page IDs" do
+      wiki("Category:Cities" => { id: 1, members: [[0, "Tokyo", 10], [0, "Osaka", 11], [0, "Kyoto", 12],
+                                                   [0, "Nara", 13], [0, "Kobe", 14]] })
+      listing = fetcher("Cities").fetch_listing
+      expect(listing.articles).to eq("Tokyo" => 10, "Osaka" => 11, "Kyoto" => 12, "Nara" => 13, "Kobe" => 14)
+      expect(listing.complete).to be(true)
+      expect(@requests.map { |r| r["continue"] }).to eq([nil, nil, "-||", "-||"])
     end
 
-    it "includes subcategory statistics when depth > 0" do
-      f = described_class.new("en", "Japanese cities", max_depth: 1)
-
-      # Parent category
-      stub_request(:get, /cmtitle=Category:Japanese%20cities/)
-        .to_return(
-          status: 200,
-          body: {
-            query: {
-              categorymembers: [
-                { ns: 0, title: "Tokyo" },
-                { ns: 14, title: "Category:Cities in Kanto" }
-              ]
-            }
-          }.to_json
-        )
-
-      # Subcategory
-      stub_request(:get, /cmtitle=Category:Cities%20in%20Kanto/)
-        .to_return(
-          status: 200,
-          body: {
-            query: {
-              categorymembers: [
-                { ns: 0, title: "Yokohama" },
-                { ns: 0, title: "Chiba" }
-              ]
-            }
-          }.to_json
-        )
-
-      preview = f.fetch_preview
-
-      expect(preview[:total_articles]).to eq 3
-      expect(preview[:total_subcategories]).to eq 1
-      expect(preview[:subcategories].size).to eq 2
-    end
-  end
-
-  describe "#fetch_articles" do
-    it "fetches articles from single page response" do
-      stub_request(:get, /en\.wikipedia\.org/)
-        .to_return(
-          status: 200,
-          body: {
-            query: {
-              categorymembers: [
-                { ns: 0, title: "Tokyo" },
-                { ns: 0, title: "Osaka" },
-                { ns: 0, title: "Kyoto" }
-              ]
-            }
-          }.to_json
-        )
-
-      articles = fetcher.fetch_articles
-      expect(articles).to contain_exactly("Tokyo", "Osaka", "Kyoto")
+    it "reads the listing once for the preview and the articles" do
+      wiki("Category:Cities" => { id: 1, members: [[0, "Tokyo", 10]] })
+      f = fetcher("Cities")
+      expect(f.fetch_preview).to include(total_articles: 1, total_subcategories: 0)
+      expect(f.fetch_articles).to eq(["Tokyo"])
+      expect(@requests.size).to eq(2)
     end
 
-    it "handles pagination with cmcontinue token" do
-      # First request
-      stub_request(:get, /en\.wikipedia\.org/)
-        .with(query: hash_excluding("cmcontinue"))
-        .to_return(
-          status: 200,
-          body: {
-            query: {
-              categorymembers: [
-                { ns: 0, title: "Article1" },
-                { ns: 0, title: "Article2" }
-              ]
-            },
-            continue: { cmcontinue: "page2token" }
-          }.to_json
-        )
-
-      # Second request with continue token
-      stub_request(:get, /en\.wikipedia\.org/)
-        .with(query: hash_including("cmcontinue" => "page2token"))
-        .to_return(
-          status: 200,
-          body: {
-            query: {
-              categorymembers: [
-                { ns: 0, title: "Article3" }
-              ]
-            }
-          }.to_json
-        )
-
-      articles = fetcher.fetch_articles
-      expect(articles.size).to eq 3
-      expect(articles).to include("Article1", "Article2", "Article3")
+    it "follows subcategories by page ID, whatever the wiki calls the namespace" do
+      wiki("Category:Wurzel" => { id: 1, members: [[0, "A", 10], [14, "Kategorie:Kind", 2]] },
+           "Kategorie:Kind" => { id: 2, members: [[0, "B", 11]] })
+      listing = fetcher("Wurzel", depth: 1, lang: "de").fetch_listing
+      expect(listing.articles.keys).to eq(%w[A B])
+      expect(listing.categories.map { |c| c[:name] }).to eq(%w[Wurzel Kind])
+      expect(@requests.map { |r| r["cmpageid"] }.compact).to eq(%w[1 2])
     end
 
-    it "returns unique articles when duplicates exist" do
-      stub_request(:get, /en\.wikipedia\.org/)
-        .to_return(
-          status: 200,
-          body: {
-            query: {
-              categorymembers: [
-                { ns: 0, title: "Tokyo" },
-                { ns: 0, title: "Tokyo" },
-                { ns: 0, title: "Osaka" }
-              ]
-            }
-          }.to_json
-        )
-
-      articles = fetcher.fetch_articles
-      expect(articles).to contain_exactly("Tokyo", "Osaka")
+    it "takes a category named with a local namespace prefix" do
+      wiki("Kategorie:Wurzel" => { id: 1, members: [[0, "A", 10]] })
+      expect(fetcher("Kategorie:Wurzel", lang: "de").fetch_articles).to eq(["A"])
     end
 
-    it "returns empty array for non-existent category" do
-      stub_request(:get, /en\.wikipedia\.org/)
-        .to_return(
-          status: 200,
-          body: { query: { categorymembers: [] } }.to_json
-        )
-
-      articles = fetcher.fetch_articles
-      expect(articles).to be_empty
+    [["A", "B"], ["B", "A"]].each do |order|
+      it "reaches what lies within the depth, whichever path the API lists first (#{order.join(', ')})" do
+        # Root -> A -> B -> C and Root -> B -> C: C is two steps from Root
+        members = order.map { |name| [14, "Category:#{name}", name == "A" ? 2 : 3] }
+        wiki("Category:Root" => { id: 1, members: members },
+             "Category:A" => { id: 2, members: [[14, "Category:B", 3]] },
+             "Category:B" => { id: 3, members: [[14, "Category:C", 4]] },
+             "Category:C" => { id: 4, members: [[0, "Film A", 10]] })
+        expect(fetcher("Root", depth: 2).fetch_articles).to eq(["Film A"])
+      end
     end
 
-    it "handles API errors gracefully" do
-      stub_request(:get, /en\.wikipedia\.org/)
-        .to_return(status: 500)
-
-      articles = fetcher.fetch_articles
-      expect(articles).to be_empty
+    it "stops at the depth asked for and visits each category once" do
+      wiki("Category:Root" => { id: 1, members: [[0, "R", 10], [14, "Category:Sub", 2]] },
+           "Category:Sub" => { id: 2, members: [[0, "S", 11], [14, "Category:Root", 1], [14, "Category:Deep", 3]] },
+           "Category:Deep" => { id: 3, members: [[0, "D", 12]] })
+      expect(fetcher("Root", depth: 1).fetch_articles).to eq(%w[R S])
+      expect(@requests.count { |r| r["cmpageid"] == "1" }).to eq(1)
     end
 
-    it "handles network timeout gracefully" do
-      stub_request(:get, /en\.wikipedia\.org/)
-        .to_timeout
-
-      articles = fetcher.fetch_articles
-      expect(articles).to be_empty
+    it "keeps titles in other scripts and with punctuation as the API gives them" do
+      wiki("Category:日本の都市" => { id: 1, members: [[0, "東京都", 10], [0, "Washington, D.C.", 11]] })
+      expect(fetcher("日本の都市", lang: "ja").fetch_articles).to eq(["東京都", "Washington, D.C."])
     end
 
-    it "handles malformed JSON response gracefully" do
-      stub_request(:get, /en\.wikipedia\.org/)
-        .to_return(
-          status: 200,
-          body: "not valid json"
-        )
-
-      articles = fetcher.fetch_articles
-      expect(articles).to be_empty
+    it "reports a category that does not exist instead of an empty one" do
+      wiki({})
+      expect { fetcher("Nowhere").fetch_listing }.to raise_error(described_class::CategoryNotFound, /Nowhere/)
     end
   end
 
-  describe "subcategory recursion" do
-    it "does not recurse into subcategories when max_depth is 0" do
-      stub_request(:get, /cmtitle=Category:Japanese%20cities/)
-        .to_return(
-          status: 200,
-          body: {
-            query: {
-              categorymembers: [
-                { ns: 0, title: "Tokyo" },
-                { ns: 14, title: "Category:Cities in Kanto" }
-              ]
-            }
-          }.to_json
-        )
-
-      articles = fetcher.fetch_articles
-      expect(articles).to eq ["Tokyo"]
-      expect(WebMock).not_to have_requested(:get, /cmtitle=Category:Cities%20in%20Kanto/)
+  describe "a listing that cannot be read in full" do
+    def expect_incomplete(f)
+      error = nil
+      expect { f.fetch_listing }.to raise_error(described_class::IncompleteListing) { |e| error = e }
+      expect(error.listing.complete).to be(false)
+      error.listing
     end
 
-    it "recurses into subcategories when max_depth > 0" do
-      f = described_class.new("en", "Japanese cities", max_depth: 1)
+    let(:cities) { { "Category:Cities" => { id: 1, members: [[0, "Tokyo", 10], [0, "Osaka", 11], [0, "Kyoto", 12]] } } }
 
-      # Parent category
-      stub_request(:get, /cmtitle=Category:Japanese%20cities/)
-        .to_return(
-          status: 200,
-          body: {
-            query: {
-              categorymembers: [
-                { ns: 0, title: "Tokyo" },
-                { ns: 14, title: "Category:Cities in Kanto" }
-              ]
-            }
-          }.to_json
-        )
-
-      # Subcategory
-      stub_request(:get, /cmtitle=Category:Cities%20in%20Kanto/)
-        .to_return(
-          status: 200,
-          body: {
-            query: {
-              categorymembers: [
-                { ns: 0, title: "Yokohama" },
-                { ns: 0, title: "Chiba" }
-              ]
-            }
-          }.to_json
-        )
-
-      articles = f.fetch_articles
-      expect(articles).to contain_exactly("Tokyo", "Yokohama", "Chiba")
+    it "carries what was read before a failing page" do
+      wiki(cities)
+      fail_at(1, "2", { status: 503 })
+      listing = nil
+      expect { listing = expect_incomplete(fetcher("Cities")) }.to output(/attempt/).to_stderr
+      expect(listing.articles.keys).to eq(%w[Tokyo Osaka])
+      expect(listing.error).to include("Cities")
     end
 
-    it "prevents infinite loops with circular category references" do
-      f = described_class.new("en", "Category A", max_depth: 5)
-
-      stub_request(:get, /cmtitle=Category:Category%20A/)
-        .to_return(
-          status: 200,
-          body: {
-            query: {
-              categorymembers: [
-                { ns: 0, title: "Article1" },
-                { ns: 14, title: "Category:Category B" }
-              ]
-            }
-          }.to_json
-        )
-
-      stub_request(:get, /cmtitle=Category:Category%20B/)
-        .to_return(
-          status: 200,
-          body: {
-            query: {
-              categorymembers: [
-                { ns: 0, title: "Article2" },
-                { ns: 14, title: "Category:Category A" }
-              ]
-            }
-          }.to_json
-        )
-
-      # Should complete without infinite loop
-      expect { f.fetch_articles }.not_to raise_error
-      articles = f.fetch_articles
-      expect(articles).to include("Article1", "Article2")
+    {
+      "an API error" => { status: 200, body: JSON.generate("error" => { "code" => "x", "info" => "Bad request" }) },
+      "a response that is not JSON" => { status: 200, body: "<html>" },
+      "a response without the member list" => { status: 200, body: JSON.generate("query" => {}) },
+      "a client error" => { status: 403 }
+    }.each do |label, response|
+      it "after #{label}" do
+        wiki(cities)
+        fail_at(1, nil, response)
+        expect(expect_incomplete(fetcher("Cities")).articles).to be_empty
+      end
     end
 
-    it "respects max_depth limit" do
-      f = described_class.new("en", "Root", max_depth: 1)
-
-      # Root
-      stub_request(:get, /cmtitle=Category:Root/)
-        .to_return(
-          status: 200,
-          body: {
-            query: {
-              categorymembers: [
-                { ns: 14, title: "Category:Level1" }
-              ]
-            }
-          }.to_json
-        )
-
-      # Level 1
-      stub_request(:get, /cmtitle=Category:Level1/)
-        .to_return(
-          status: 200,
-          body: {
-            query: {
-              categorymembers: [
-                { ns: 0, title: "Article1" },
-                { ns: 14, title: "Category:Level2" }
-              ]
-            }
-          }.to_json
-        )
-
-      # Level 2 should not be called
-      stub_request(:get, /cmtitle=Category:Level2/)
-        .to_return(
-          status: 200,
-          body: {
-            query: { categorymembers: [{ ns: 0, title: "Article2" }] }
-          }.to_json
-        )
-
-      articles = f.fetch_articles
-      expect(articles).to eq ["Article1"]
-      expect(WebMock).not_to have_requested(:get, /cmtitle=Category:Level2/)
-    end
-  end
-
-  describe "caching" do
-    let(:cache_dir) { Dir.mktmpdir("wp2txt_test_") }
-
-    after do
-      FileUtils.rm_rf(cache_dir)
+    it "keeps reporting the failure when asked again" do
+      wiki(cities)
+      fail_at(1, "2", { status: 200, body: JSON.generate("query" => "broken") })
+      f = fetcher("Cities")
+      expect_incomplete(f)
+      expect { f.fetch_articles }.to raise_error(described_class::IncompleteListing)
     end
 
-    it "caches category members to SQLite database" do
-      f = described_class.new("en", "Test Category")
-      f.enable_cache(cache_dir)
-
-      stub_request(:get, /en\.wikipedia\.org/)
-        .to_return(
-          status: 200,
-          body: {
-            query: {
-              categorymembers: [{ ns: 0, title: "Cached Article" }]
-            }
-          }.to_json
-        )
-
-      f.fetch_articles
-
-      # SQLite cache file should exist
-      cache_files = Dir.glob(File.join(cache_dir, "categories_*.sqlite3"))
-      expect(cache_files.size).to eq 1
-    end
-
-    it "uses cached data on subsequent calls" do
-      f = described_class.new("en", "Test Category")
-      f.enable_cache(cache_dir)
-
-      # Pre-populate cache using CategoryCache
-      cache = Wp2txt::CategoryCache.new("en", cache_dir: cache_dir)
-      cache.save("Test Category", ["Cached Article"], [])
-      cache.close
-
-      # Should not make API request
-      articles = f.fetch_articles
-      expect(articles).to eq ["Cached Article"]
-      expect(WebMock).not_to have_requested(:get, /wikipedia\.org/)
-    end
-
-    it "ignores stale cache" do
-      f = described_class.new("en", "Test Category")
-      f.enable_cache(cache_dir)
-
-      # Pre-populate cache using CategoryCache
-      cache = Wp2txt::CategoryCache.new("en", cache_dir: cache_dir, expiry_days: 7)
-      cache.save("Test Category", ["Old Article"], [])
-
-      # Manually update cached_at to make it old (8 days ago)
-      cache.instance_variable_get(:@db).execute(
-        "UPDATE categories SET cached_at = ? WHERE name = ?",
-        [Time.now.to_i - (8 * 24 * 3600), "Test Category"]
-      )
-      cache.close
-
-      stub_request(:get, /en\.wikipedia\.org/)
-        .to_return(
-          status: 200,
-          body: {
-            query: {
-              categorymembers: [{ ns: 0, title: "Fresh Article" }]
-            }
-          }.to_json
-        )
-
-      articles = f.fetch_articles
-      expect(articles).to eq ["Fresh Article"]
-    end
-  end
-
-  describe "special characters in category names" do
-    it "handles spaces in category names" do
-      f = described_class.new("en", "Japanese cities")
-
-      stub_request(:get, /cmtitle=Category:Japanese%20cities/)
-        .to_return(
-          status: 200,
-          body: { query: { categorymembers: [{ ns: 0, title: "Tokyo" }] } }.to_json
-        )
-
-      articles = f.fetch_articles
-      expect(articles).to eq ["Tokyo"]
-    end
-
-    it "handles Unicode category names" do
-      f = described_class.new("ja", "日本の都市")
-
-      stub_request(:get, /ja\.wikipedia\.org/)
-        .to_return(
-          status: 200,
-          body: { query: { categorymembers: [{ ns: 0, title: "東京" }] } }.to_json
-        )
-
-      articles = f.fetch_articles
-      expect(articles).to eq ["東京"]
-    end
-
-    it "handles special characters in category names" do
-      f = described_class.new("en", "Rock & Roll")
-
-      stub_request(:get, /cmtitle=Category:Rock%20%26%20Roll/)
-        .to_return(
-          status: 200,
-          body: { query: { categorymembers: [{ ns: 0, title: "Elvis" }] } }.to_json
-        )
-
-      articles = f.fetch_articles
-      expect(articles).to eq ["Elvis"]
-    end
-  end
-
-  describe "multilingual support" do
-    it "works with Japanese Wikipedia" do
-      f = described_class.new("ja", "日本の都市")
-
-      stub_request(:get, /ja\.wikipedia\.org/)
-        .to_return(
-          status: 200,
-          body: { query: { categorymembers: [{ ns: 0, title: "東京" }] } }.to_json
-        )
-
-      expect(f.fetch_articles).to eq ["東京"]
-    end
-
-    it "works with German Wikipedia" do
-      f = described_class.new("de", "Stadt in Deutschland")
-
-      stub_request(:get, /de\.wikipedia\.org/)
-        .to_return(
-          status: 200,
-          body: { query: { categorymembers: [{ ns: 0, title: "Berlin" }] } }.to_json
-        )
-
-      expect(f.fetch_articles).to eq ["Berlin"]
+    it "when the continuation does not advance" do
+      wiki(cities)
+      fail_at(1, "2", { status: 200, body: JSON.generate("query" => { "categorymembers" => [] },
+                                                         "continue" => { "cmcontinue" => "2", "continue" => "-||" }) })
+      expect_incomplete(fetcher("Cities"))
     end
   end
 end

@@ -419,7 +419,7 @@ module Wp2txt
         offset_pairs.each do |offset, next_offset|
           f.seek(offset)
           data = next_offset ? f.read(next_offset - offset) : f.read
-          xml = MetadataIndexBuilder.decompress_bz2(data)
+          xml = Wp2txt.decompress_bz2(data)
           xml.scan(MetadataIndexBuilder::PAGE_BLOCK_REGEX) do
             scan_page(::Regexp.last_match(1), renderer, rows)
           end

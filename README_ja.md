@@ -94,7 +94,11 @@ docker run -it -v /path/to/localdata:/data ghcr.io/yohasebe/wp2txt
 
     $ wp2txt --lang=ja --articles="認知言語学,生成文法" -o ./articles
 
-インデックスファイルと必要なデータストリームのみがダウンロードされるため、フルダンプの処理よりはるかに高速です。
+インデックスファイルと、指定した記事を含むダンプの部分だけをダウンロードします。記事がダンプのどこにあっても数メガバイトで済み、取得した部分は次回以降のためにキャッシュに残ります。
+
+タイトルはWikipediaの書き方どおりに照合します。アンダースコア、先頭の小文字、英語または各言語の名前空間接頭辞を受け付けます。リダイレクトは一段たどり、その記事を指定したタイトルで書き出します。`--no-follow-redirects` を付けるとリダイレクトのページそのものを抽出します。カンマを含むタイトルは、1行に1つずつファイルに書いて渡します：
+
+    $ wp2txt --lang=ja --articles-file=titles.txt -o ./articles
 
 ### カテゴリから記事を抽出
 
@@ -107,6 +111,39 @@ docker run -it -v /path/to/localdata:/data ghcr.io/yohasebe/wp2txt
 ダウンロードせずにプレビュー（記事数を表示）：
 
     $ wp2txt --lang=ja --from-category="日本の都市" --dry-run
+
+カテゴリの一覧を最後まで取得できなかったときは抽出を中止します。`--allow-incomplete-category` を付けると取得できた分を抽出し、一覧が不完全だったことをマニフェストに記録します。
+
+### 記事・カテゴリ指定の抽出結果
+
+`--articles`、`--articles-file`、`--from-category` では、指定したタイトルはそれぞれ「書き出し」「`--skip-empty` による省略」「理由つきの失敗」のいずれかで終わります。終了コードでどれだったかが分かります：
+
+| 終了コード | 意味 |
+|-----------|------|
+| 0 | 指定したタイトルはすべて書き出しまたは省略 |
+| 2 | 一部のタイトルが失敗し、残りは書き出し |
+| 1 | 何も書き出せなかった、または途中で止まった |
+
+出力ファイルの隣にマニフェストを書き出します（日本語版の `--articles` なら `jawiki_articles.manifest.json`、`--from-category` では `articles` の代わりにカテゴリ名）。使ったダンプの版（`source`）、指定した各タイトルの結果（`requests`、見つかったタイトルを含む）、件数、書き出したファイルを記録します。別のタイトルですでに書き出した記事に行き着いたタイトルには `same_as` でそのタイトルを示し、`records` は記事を1件ずつ数えます：
+
+```json
+{
+  "run_id": "…",
+  "wp2txt_version": "2.5.0",
+  "template_patterns": "…",
+  "exit_code": 2,
+  "source": {"lang": "ja", "date": "20261101", "snapshot": "…", "chosen": "recent"},
+  "counts": {"requested": 3, "located": 2, "retrieved": 2, "written": 2, "records": 2, "skipped_empty": 0, "failed": 1},
+  "requests": [
+    {"requested_title": "東京", "status": "written", "title": "東京"},
+    {"requested_title": "京都", "status": "written", "title": "京都"},
+    {"requested_title": "存在しないページ", "status": "failed", "reason": "not_found"}
+  ],
+  "output_files": ["jawiki_articles.txt"]
+}
+```
+
+失敗の理由: `not_found`（ダンプにそのタイトルがない）、`redirect_unresolved`（リダイレクト先がない、さらにリダイレクト、または別のウィキ）、`text_unavailable`（ダンプにそのページの本文がない）、`truncated` と `stream_unavailable`（そのページを含むダンプの部分を読めない、または取得できない）、`index_mismatch` と `identity_mismatch`（索引とダンプが食い違う）。同じ出力先で再実行すると、前回のマニフェストに載っているファイルを置き換えます。失敗した実行はマニフェストを残しません。
 
 ### ローカルダンプファイルを処理
 
@@ -203,9 +240,13 @@ QID・並べ替えの鍵がなければ `null`、曖昧さ回避の印がなけ�
     $ wp2txt --cache-status           # キャッシュ状態を表示
     $ wp2txt --cache-clear            # 全キャッシュをクリア
     $ wp2txt --cache-clear --lang=ja  # 日本語のみクリア
-    $ wp2txt --update-cache           # 強制的に新規ダウンロード
+    $ wp2txt --update-cache           # 新しいダンプの版を今すぐ確認
 
-キャッシュが有効期限（デフォルト: 30日）を超えると、wp2txtは警告を表示しますが、キャッシュされたデータの使用は許可されます。
+wp2txtはWikimediaが完了としている最新のダンプを使います。新しい版の確認は `dump_expiry_days`（デフォルト: 30日）に1回までで、`--update-cache` を付けるとすぐに確認します。`--dump-date YYYYMMDD` で版を指定することもできます：
+
+    $ wp2txt --lang=ja --dump-date=20261101 --articles="東京" -o ./articles
+
+キャッシュしたファイルは、Wikimediaがその版について公開しているサイズとSHA-1ダイジェストで照合します。一致しないファイルは `<name>.bad-<time>` として退避し、取得し直します。ネットワークにつながらないときは、キャッシュにある最新の版を使います。版ごとのファイルはハードリンクで専用のディレクトリに置くため、キャッシュディレクトリはハードリンクを作れるファイルシステム上に置いてください。
 
 ## 詳細オプション
 
@@ -248,12 +289,14 @@ QID・並べ替えの鍵がなければ `null`、曖昧さ回避の印がなけ�
 
 ### テンプレート展開
 
-一般的なMediaWikiテンプレートは自動的に展開されます（デフォルトで有効）：
+テンプレートはデフォルトで展開します。日本語、英語、ドイツ語、フランス語、スペイン語、イタリア語、ロシア語、中国語、ポルトガル語、オランダ語、ポーランド語、アラビア語、韓国語の各版では、よく使われるインラインのテンプレートを、その版の表示から学んだパターンでその版と同じように表示します。たとえば `{{lang-de|Wort}}` は日本語版では「ドイツ語: Wort」、英語版では「German: Wort」になります。出力を計算するテンプレート（単位換算、年齢、座標）は再現せず、記事に書かれた値を残します。年齢はダンプの日付から数えます。wp2txtが知らないテンプレートは、最初の名前なし引数に置き換えます（その引数が言語コードで後に別の引数があれば、そちらを使います）。
+
+その他の一般的なテンプレートはwp2txt独自の規則で展開します：
 
 | テンプレート | 出力 |
 |--------------|------|
 | `{{birth date\|1990\|5\|15}}` | May 15, 1990 |
-| `{{convert\|100\|km\|mi}}` | 100 km (62 mi) |
+| `{{convert\|100\|km\|mi}}` | 100 km |
 | `{{coord\|35\|41\|N\|139\|41\|E}}` | 35°41′N 139°41′E |
 | `{{lang\|ja\|日本語}}` | 日本語 |
 | `{{nihongo\|Tokyo\|東京\|Tōkyō}}` | Tokyo (東京, Tōkyō) |
@@ -280,11 +323,15 @@ QID・並べ替えの鍵がなければ `null`、曖昧さ回避の印がなけ�
       -i, --input=<s>                  圧縮ファイル(bz2)またはXMLファイルへのパス
       -L, --lang=<s>                   Wikipedia言語コード（例: ja, en, de）
       -A, --articles=<s>               特定の記事タイトル（カンマ区切り）
+      --articles-file=<s>              記事タイトルのファイル（1行に1つ）
+      -w, --no-follow-redirects        リダイレクトのページそのものを抽出
       -G, --from-category=<s>          Wikipediaカテゴリから記事を抽出
       -D, --depth=<i>                  サブカテゴリ再帰深度（デフォルト: 0）
       -y, --yes                        確認プロンプトをスキップ
       --dry-run                        カテゴリ抽出をプレビュー
-      -U, --update-cache               キャッシュファイルを強制更新
+      --allow-incomplete-category      カテゴリを最後まで一覧できないとき、取得できた分を抽出
+      -U, --update-cache               新しいダンプの版を今すぐ確認
+      --dump-date=<s>                  この日付（YYYYMMDD）のダンプを使う
 
     出力オプション:
       -o, --output-dir=<s>             出力ディレクトリ（デフォルト: カレント）
@@ -355,8 +402,7 @@ QID・並べ替えの鍵がなければ `null`、曖昧さ回避の印がなけ�
 
 ```yaml
 cache:
-  dump_expiry_days: 30      # ダンプが古いと見なされるまでの日数（1-365）
-  category_expiry_days: 7   # カテゴリキャッシュの有効期限（1-90）
+  dump_expiry_days: 30      # 新しいダンプの版を確認する間隔の日数（1-365）
   directory: ~/.wp2txt/cache
 
 defaults:

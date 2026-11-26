@@ -119,9 +119,23 @@ module Wp2txt
     }
   }.freeze
 
+  # {{!}} and {{=}} stand for a literal "|" and "=" inside template
+  # arguments; they become those characters only once templates are expanded,
+  # so they are held until then as noncharacters, which Unicode reserves for
+  # a program's internal use and text for interchange does not hold
+  LITERAL_PIPE = "\u{FDD0}"
+  LITERAL_EQUALS = "\u{FDD1}"
+  # Noncharacters this program uses internally (see also TemplatePatterns)
+  INTERNAL_CHARACTERS = "\u{FDD0}-\u{FDD5}"
+  INTERNAL_CHARACTER_REFERENCE = /&#(?:x0*fdd[0-5]|0*6497[6-9]|0*6498[01]);/i
+
   def format_wiki(text, config = {})
     # Work with a mutable copy to reduce intermediate string allocations
-    result = +text.to_s
+    # The noncharacters used as placeholders are not text: any in the input
+    # are shown as U+FFFD rather than taken for "|" or "="
+    result = text.to_s.tr(INTERNAL_CHARACTERS, "\u{FFFD}")
+    result.gsub!(/\{\{\s*!\s*\}\}/, LITERAL_PIPE)
+    result.gsub!(/\{\{\s*=\s*\}\}/, LITERAL_EQUALS)
 
     # Early exit: Skip expensive processing if no templates present
     has_templates = result.include?("{{")
@@ -132,7 +146,8 @@ module Wp2txt
       magic_expander = MagicWordExpander.new(
         config[:title],
         namespace: config[:namespace] || "",
-        dump_date: config[:dump_date]
+        dump_date: config[:dump_date],
+        literal_equals: LITERAL_EQUALS
       )
       result = magic_expander.expand(result)
     end
@@ -141,7 +156,8 @@ module Wp2txt
     # This evaluates {{#if:...}}, {{#switch:...}}, {{#expr:...}}, etc.
     if config[:expand_templates] && has_templates && result.include?("{{#")
       parser_functions = ParserFunctions.new(
-        reference_date: config[:dump_date]
+        reference_date: config[:dump_date],
+        literal_equals: LITERAL_EQUALS
       )
       result = parser_functions.evaluate(result)
     end
@@ -149,8 +165,13 @@ module Wp2txt
     # Expand common templates if enabled and text still contains templates
     # This converts {{birth date|...}}, {{convert|...}}, etc. to readable text
     if config[:expand_templates] && result.include?("{{")
+      # Templates it does not know are left for the cleaner, which removes
+      # those removed by rule and keeps what the others were given to show
       template_expander = TemplateExpander.new(
-        reference_date: config[:dump_date]
+        reference_date: config[:dump_date],
+        lang: config[:lang],
+        preserve_unknown: true,
+        literal_equals: LITERAL_EQUALS
       )
       result = template_expander.expand(result)
     end
@@ -158,12 +179,15 @@ module Wp2txt
     # CPU-intensive regex processing (can be parallelized with Ractor)
     result = format_wiki_regex_transform(result, config)
 
+    # A character reference to a placeholder is not one either
+    result.gsub!(INTERNAL_CHARACTER_REFERENCE, "\u{FFFD}")
     # Decode HTML entities (e.g., &Oslash; → Ø)
     # This uses HTMLEntities gem - must be done outside Ractor
     result = special_chr(result)
 
     # Convert marker placeholders to final [MARKER] format
     result = finalize_markers(result)
+    result.tr!(LITERAL_PIPE + LITERAL_EQUALS, "|=")
     result
   end
 
@@ -426,6 +450,12 @@ module Wp2txt
   REF_OPEN_PLACEHOLDER  = "«REFOPEN»"
   REF_CLOSE_PLACEHOLDER = "«REFCLOSE»"
 
+  # A single bracket is a link only when it opens with a URL; any other is
+  # shown as written ("[sic]", "[англ.]"), held as these until the scan ends
+  LITERAL_BRACKETS = "\u{FDD4}\u{FDD5}"
+  URL_START = %r{\A(?:(?:https?|ftps?|sftp|git|ircs?|nntp|svn|ssh|telnet|gopher|mms|redis|worldwind|wikipedia)://|//|
+                 (?:mailto|news|tel|sips?|sms|urn|geo|magnet|xmpp|bitcoin|matrix):)}xi.freeze
+
   def process_external_links(str)
     # Early exit if no external links present
     return str unless str.include?("[")
@@ -434,7 +464,9 @@ module Wp2txt
                        .gsub("[/ref]", REF_CLOSE_PLACEHOLDER)
 
     processed = process_nested_single_pass(protected_str, "[", "]") do |contents|
-      if /\A\s.+\s\z/ =~ contents
+      if !contents.strip.match?(URL_START)
+        "#{LITERAL_BRACKETS[0]}#{contents}#{LITERAL_BRACKETS[1]}"
+      elsif /\A\s.+\s\z/ =~ contents
         " (#{contents.strip}) "
       else
         parts = contents.split(" ", 2)
@@ -449,6 +481,7 @@ module Wp2txt
 
     processed.gsub(REF_OPEN_PLACEHOLDER, "[ref]")
              .gsub(REF_CLOSE_PLACEHOLDER, "[/ref]")
+             .tr(LITERAL_BRACKETS, "[]")
   end
 
   #################### template processing ####################
@@ -584,142 +617,144 @@ module Wp2txt
     # Early exit if no templates present
     return str unless str.include?("{{")
 
+    # What a template shows is text: an "=" in it does not name an argument
+    # of a template around it
     process_nested_single_pass(str, "{{", "}}") do |contents|
-      parts = WikitextRegions.split_pipes(contents)
-      template_name = (parts[0] || "").strip
-      template_name_lower = template_name.downcase
-
-      # =========================================================================
-      # Specific template handlers (order matters - check before generic patterns)
-      # =========================================================================
-
-      # {{IPA|...}} or {{IPA-xx|...}} or {{IPAc-xx|...}}
-      # Must be checked BEFORE mixed_script_templates which also contains IPA
-      if template_name_lower == "ipa" || template_name_lower.start_with?("ipa-") || template_name_lower.start_with?("ipac-")
-        if enabled_markers.include?(:ipa)
-          marker_placeholder(:ipa)
-        else
-          (parts[1] || "").to_s.strip
-        end
-      # Language templates: {{lang|code|text}} or {{lang-xx|text}}
-      # Must be checked BEFORE mixed_script_templates which also contains lang
-      elsif template_name_lower == "lang"
-        parts.size >= 3 ? parts[2].to_s.strip : (parts[1] || "").to_s.strip
-      elsif template_name_lower.start_with?("lang-")
-        (parts[1] || "").to_s.strip
-      elsif template_name_lower == "fontsize"
-        parts.size >= 3 ? parts[2].to_s.strip : (parts[1] || "").to_s.strip
-      # {{langwithname|code|name|text}} - extract the text (3rd param)
-      elsif template_name_lower == "langwithname"
-        parts.size >= 4 ? parts[3].to_s.strip : (parts.last || "").to_s.strip
-      # {{math|...}} or {{mvar|...}} - mathematical notation
-      elsif template_name_lower == "math" || template_name_lower == "mvar"
-        if enabled_markers.include?(:math)
-          marker_placeholder(:math)
-        else
-          (parts[1] || "").to_s.strip
-        end
-      # {{chem|...}} or {{ce|...}} - chemical formulas
-      elsif template_name_lower == "chem" || template_name_lower == "ce"
-        if enabled_markers.include?(:chem)
-          marker_placeholder(:chem)
-        else
-          (parts[1] || "").to_s.strip
-        end
-
-      # =========================================================================
-      # Data-driven template matching (generic patterns from template_aliases.json)
-      # =========================================================================
-
-      # Handle citation templates
-      elsif CITATION_TEMPLATE_REGEX.match?(contents)
-        if extract_citations
-          format_citation(contents)
-        else
-          ""
-        end
-      # Remove navigation/reference templates entirely
-      elsif REMOVE_TEMPLATES_REGEX.match?(contents)
-        ""
-      # Remove flag templates (data-driven)
-      elsif FLAG_TEMPLATE_REGEX.match?(contents) || COUNTRY_CODE_REGEX.match?(template_name)
-        ""
-      # Ruby text templates: 読み仮名, ruby, etc. (data-driven)
-      elsif template_matches?(template_name, RUBY_TEXT_TEMPLATES)
-        text = (parts[1] || "").strip
-        reading = (parts[2] || "").strip
-        reading.empty? ? text : "#{text}（#{reading}）"
-      # Interwiki link templates: 仮リンク, ill, interlanguage link (data-driven)
-      elsif template_matches?(template_name, INTERWIKI_LINK_TEMPLATES)
-        # First parameter is display text
-        (parts[1] || "").to_s.strip
-      # Mixed script templates: nihongo, transl, etc. (data-driven)
-      elsif template_matches?(template_name, MIXED_SCRIPT_TEMPLATES)
-        # Format depends on template type
-        if template_name_lower == "nihongo" || template_name_lower.start_with?("nihongo")
-          text = (parts[1] || "").strip
-          kanji = (parts[2] || "").strip
-          romaji = (parts[3] || "").strip
-          if kanji.empty? && romaji.empty?
-            text
-          elsif romaji.empty?
-            "#{text} (#{kanji})"
-          elsif kanji.empty?
-            "#{text} (#{romaji})"
-          else
-            "#{text} (#{kanji}, #{romaji})"
-          end
-        elsif template_name_lower == "transl" || template_name_lower == "transliteration"
-          # {{transl|lang|text}} -> text
-          (parts[2] || parts[1] || "").to_s.strip
-        else
-          # Default: extract first content parameter
-          (parts[1] || "").to_s.strip
-        end
-      # Convert templates (data-driven)
-      elsif template_matches?(template_name, CONVERT_TEMPLATES)
-        num = (parts[1] || "").strip
-        unit = (parts[2] || "").strip
-        unit.empty? ? num : "#{num} #{unit}"
-      # Formatting templates: small, nowrap, nbsp, etc. (data-driven)
-      elsif FORMATTING_TEMPLATE_REGEX.match?(contents)
-        if template_name_lower == "nbsp"
-          " "  # Non-breaking space
-        else
-          # Extract content from formatting template
-          (parts[1] || "").to_s.strip
-        end
-      # Default handling for other templates
-      else
-        extract_template_content(parts)
-      end
+      TemplateArgs.literal_equals(inline_template_text(contents, enabled_markers, extract_citations), LITERAL_EQUALS)
     end
   end
 
-  # Extract meaningful content from template parts
-  def extract_template_content(parts)
-    return "" if parts.empty?
-    return parts[0].to_s.strip if parts.size == 1
+  def inline_template_text(contents, enabled_markers, extract_citations)
+    parts = WikitextRegions.split_pipes(contents)
+    template_name = (parts[0] || "").strip
+    template_name_lower = template_name.downcase
 
-    # Skip the template name, try to find non-parameter content
-    parts[1..].each do |part|
-      next if part.nil?
-      # Skip if it looks like a parameter (contains =)
-      next if part.include?("=")
-      content = part.strip
-      return content unless content.empty?
-    end
+    # =========================================================================
+    # Specific template handlers (order matters - check before generic patterns)
+    # =========================================================================
 
-    # If all parts have =, try to extract value from first parameter
-    parts[1..].each do |part|
-      next if part.nil?
-      if part.include?("=")
-        key, value = part.split("=", 2)
-        return value.to_s.strip unless value.nil? || value.strip.empty?
+    # {{IPA|...}} or {{IPA-xx|...}} or {{IPAc-xx|...}}
+    # Must be checked BEFORE mixed_script_templates which also contains IPA
+    if template_name_lower == "ipa" || template_name_lower.start_with?("ipa-") || template_name_lower.start_with?("ipac-")
+      if enabled_markers.include?(:ipa)
+        marker_placeholder(:ipa)
+      else
+        (parts[1] || "").to_s.strip
       end
-    end
+    # Language templates: {{lang|code|text}} or {{lang-xx|text}}
+    # Must be checked BEFORE mixed_script_templates which also contains lang
+    elsif template_name_lower == "lang"
+      parts.size >= 3 ? parts[2].to_s.strip : (parts[1] || "").to_s.strip
+    elsif template_name_lower.start_with?("lang-")
+      (parts[1] || "").to_s.strip
+    elsif template_name_lower == "fontsize"
+      parts.size >= 3 ? parts[2].to_s.strip : (parts[1] || "").to_s.strip
+    # {{langwithname|code|name|text}} - extract the text (3rd param)
+    elsif template_name_lower == "langwithname"
+      parts.size >= 4 ? parts[3].to_s.strip : (parts.last || "").to_s.strip
+    # {{math|...}} or {{mvar|...}} - mathematical notation
+    elsif template_name_lower == "math" || template_name_lower == "mvar"
+      if enabled_markers.include?(:math)
+        marker_placeholder(:math)
+      else
+        (parts[1] || "").to_s.strip
+      end
+    # {{chem|...}} or {{ce|...}} - chemical formulas
+    elsif template_name_lower == "chem" || template_name_lower == "ce"
+      if enabled_markers.include?(:chem)
+        marker_placeholder(:chem)
+      else
+        (parts[1] || "").to_s.strip
+      end
 
-    ""
+    # =========================================================================
+    # Data-driven template matching (generic patterns from template_aliases.json)
+    # =========================================================================
+
+    # Handle citation templates
+    elsif CITATION_TEMPLATE_REGEX.match?(contents)
+      if extract_citations
+        format_citation(contents)
+      else
+        ""
+      end
+    # Remove navigation/reference templates entirely
+    elsif REMOVE_TEMPLATES_REGEX.match?(contents)
+      ""
+    # Remove flag templates (data-driven)
+    elsif FLAG_TEMPLATE_REGEX.match?(contents) || COUNTRY_CODE_REGEX.match?(template_name)
+      ""
+    # Ruby text templates: 読み仮名, ruby, etc. (data-driven)
+    elsif template_matches?(template_name, RUBY_TEXT_TEMPLATES)
+      text = (parts[1] || "").strip
+      reading = (parts[2] || "").strip
+      reading.empty? ? text : "#{text}（#{reading}）"
+    # Interwiki link templates: 仮リンク, ill, interlanguage link (data-driven)
+    elsif template_matches?(template_name, INTERWIKI_LINK_TEMPLATES)
+      # First parameter is display text
+      (parts[1] || "").to_s.strip
+    # Mixed script templates: nihongo, transl, etc. (data-driven)
+    elsif template_matches?(template_name, MIXED_SCRIPT_TEMPLATES)
+      # Format depends on template type
+      if template_name_lower == "nihongo" || template_name_lower.start_with?("nihongo")
+        text = (parts[1] || "").strip
+        kanji = (parts[2] || "").strip
+        romaji = (parts[3] || "").strip
+        if kanji.empty? && romaji.empty?
+          text
+        elsif romaji.empty?
+          "#{text} (#{kanji})"
+        elsif kanji.empty?
+          "#{text} (#{romaji})"
+        else
+          "#{text} (#{kanji}, #{romaji})"
+        end
+      elsif template_name_lower == "transl" || template_name_lower == "transliteration"
+        # {{transl|lang|text}} -> text
+        (parts[2] || parts[1] || "").to_s.strip
+      else
+        # Default: extract first content parameter
+        (parts[1] || "").to_s.strip
+      end
+    # Convert templates (data-driven)
+    elsif template_matches?(template_name, CONVERT_TEMPLATES)
+      num = (parts[1] || "").strip
+      unit = (parts[2] || "").strip
+      unit.empty? ? num : "#{num} #{unit}"
+    # Formatting templates: small, nowrap, nbsp, etc. (data-driven)
+    elsif FORMATTING_TEMPLATE_REGEX.match?(contents)
+      if template_name_lower == "nbsp"
+        " "  # Non-breaking space
+      else
+        # Extract content from formatting template
+        (parts[1] || "").to_s.strip
+      end
+    # Default handling for other templates
+    else
+      extract_template_content(parts)
+    end
+  end
+
+  # The text an unknown template was given to show: its first unnamed
+  # argument, passing over a language code when another follows it. Named
+  # arguments are settings, and a template given nothing shows nothing of the
+  # article's
+  def extract_template_content(parts)
+    candidates = TemplateArgs.parse(parts[1..].to_a).positional.map { |arg| arg.to_s.strip }.reject(&:empty?)
+    candidates.shift if candidates.size > 1 && language_code?(candidates.first)
+    candidates.first || ""
+  end
+
+  # A code of a Wikipedia edition's language, alone or with a subtag ("zh-hant")
+  def language_code?(arg)
+    LANGUAGE_CODES.key?(arg) || (arg.match?(LANGUAGE_CODE_ARG) && LANGUAGE_CODES.key?(arg.split("-").first))
+  end
+
+  LANGUAGE_CODE_ARG = /\A[a-z]{2,3}(?:-[a-z]{2,4})?\z/
+  LANGUAGE_CODES = begin
+    path = File.join(__dir__, "data", "language_metadata.json")
+    codes = File.exist?(path) ? JSON.parse(File.read(path))["languages"].keys : []
+    codes.to_h { |code| [code, true] }
   end
 
   # =========================================================================

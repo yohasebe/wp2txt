@@ -779,13 +779,13 @@ class WpApp
       return extract_category_articles(opts)
     end
 
-    if opts[:articles] && opts[:lang]
+    if (opts[:articles] || opts[:articles_file]) && opts[:lang]
       # Article extraction mode
       return extract_specific_articles(opts)
     end
 
     input_path = if opts[:lang]
-                   download_dump(opts[:lang], opts[:cache_dir])
+                   download_dump(opts[:lang], opts[:cache_dir], dump_date: opts[:dump_date], update: opts[:update_cache])
                  else
                    opts[:input]
                  end
@@ -825,6 +825,15 @@ class WpApp
 
     # Parse markers option
     config[:markers] = parse_markers_option(opts[:markers])
+
+    # Templates are read as the dump's wiki reads them, and count dates from
+    # the dump's date (from --lang, or a Wikimedia dump file's name)
+    lang, date = Wp2txt::DumpSnapshot.name_info(input_path)
+    config[:lang] = opts[:lang] || lang
+    config[:dump_date] = Wp2txt::DumpSnapshot.time_of(date)
+    if config[:expand_templates] && config[:dump_date].nil?
+      print_warning("The dump's date is not in the input file's name; templates that count from today (ages) use the day of this run.")
+    end
 
     # Imported page properties ride along in JSON output;
     # loaded here, before any worker is forked, so workers share the table
@@ -915,14 +924,13 @@ class WpApp
     puts
     puts pastel.dim("Available settings:")
     print_list_item("cache.dump_expiry_days - Days before dump cache expires (default: 30)")
-    print_list_item("cache.category_expiry_days - Days before category cache expires (default: 7)")
     print_list_item("cache.directory - Cache directory location")
     print_list_item("defaults.format - Default output format (text/json)")
     print_list_item("defaults.depth - Default subcategory recursion depth")
   end
 
   # Download dump for a language
-  def download_dump(lang, cache_dir)
+  def download_dump(lang, cache_dir, dump_date: nil, update: false)
     app_config = Wp2txt::CLI.config
 
     print_mode_banner("Auto-Download", {
@@ -933,7 +941,9 @@ class WpApp
     manager = Wp2txt::DumpManager.new(
       lang,
       cache_dir: cache_dir,
-      dump_expiry_days: app_config.dump_expiry_days
+      dump_expiry_days: app_config.dump_expiry_days,
+      dump_date: dump_date,
+      update: update
     )
 
     # Check for latest dump
@@ -963,5 +973,12 @@ Signal.trap("INT") do
 end
 
 # Create new instance and run with proper exit code
-exit_code = WpApp.new.run
+app = WpApp.new
+exit_code = begin
+  app.run
+rescue Wp2txt::NetworkError, Wp2txt::SnapshotError => e
+  # The dump version could not be chosen or a file of it could not be fetched
+  app.print_error(e.message)
+  Wp2txt::CliUI::EXIT_ERROR
+end
 exit(exit_code || Wp2txt::CliUI::EXIT_SUCCESS)

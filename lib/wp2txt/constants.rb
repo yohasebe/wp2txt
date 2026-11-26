@@ -71,7 +71,6 @@ module Wp2txt
   DEFAULT_DUMP_EXPIRY_DAYS = 30
 
   # Default expiry for category member cache
-  DEFAULT_CATEGORY_CACHE_EXPIRY_DAYS = 7
 
   # ---------------------------------------------------------------------------
   # Network Settings

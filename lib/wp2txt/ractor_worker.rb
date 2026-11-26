@@ -135,9 +135,9 @@ module Wp2txt
               raise "Unknown operation: #{op}"
             end
           rescue StandardError
-            nil # Return nil on error
+            next [i, nil, true] # Done again outside, where an error is reported as usual
           end
-          [i, result] # Return index and result for ordering
+          [i, result, false] # Index for ordering, result, and whether it failed
         end
       end
 
@@ -145,8 +145,10 @@ module Wp2txt
       collected = Array.new(items.size)
       ractors.each do |r|
         r.join
-        idx, result = r.value
-        collected[idx] = result
+        idx, result, failed = r.value
+        # An item that failed inside a Ractor is processed again here, so its
+        # error reaches the caller instead of the item going missing
+        collected[idx] = failed ? process_single(items[idx], operation, frozen_config) : result
       end
 
       collected

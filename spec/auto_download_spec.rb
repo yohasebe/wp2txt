@@ -164,15 +164,18 @@ RSpec.describe "Wp2txt Auto Download" do
     end
 
     describe "#clear_cache!" do
-      it "removes language-specific cache directory" do
+      it "removes everything cached for the language and nothing for others" do
         manager = Wp2txt::DumpManager.new(:ja, cache_dir: cache_dir)
-        lang_dir = File.join(cache_dir, "jawiki")
-        FileUtils.mkdir_p(lang_dir)
-        File.write(File.join(lang_dir, "test.txt"), "test")
+        mine = %w[jawiki-20260101-multistream-index.txt.bz2 jawiki-20260101-multistream.xml.bz2
+                  jawiki-20260101-multistream-18streams.xml.bz2 jawiki-checked.json]
+        mine.each { |name| File.write(File.join(cache_dir, name), "x") }
+        snapshot_dir = File.join(cache_dir, "jawiki-20260101-0123456789ab", "streams")
+        FileUtils.mkdir_p(snapshot_dir)
+        others = %w[enwiki-20260101-multistream-index.txt.bz2 jawiktionary-20260101-pages.xml.bz2]
+        others.each { |name| File.write(File.join(cache_dir, name), "x") }
 
-        expect(File.exist?(lang_dir)).to be true
         manager.clear_cache!
-        expect(File.exist?(lang_dir)).to be false
+        expect(Dir.children(cache_dir)).to match_array(others)
       end
     end
 

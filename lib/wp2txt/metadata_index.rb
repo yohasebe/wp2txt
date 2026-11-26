@@ -8,6 +8,8 @@ require "parallel"
 require "time"
 require "json"
 require_relative "regex"
+require_relative "bz2_stream"
+require_relative "site_info"
 require_relative "section_extractor"
 require_relative "version"
 
@@ -727,9 +729,7 @@ module Wp2txt
       return "first-letter" if @stream_offsets.empty?
 
       header_end = @stream_offsets.first.positive? ? @stream_offsets.first : @stream_offsets[1]
-      xml = self.class.decompress_bz2(File.binread(@multistream_path, header_end))
-      siteinfo = xml[%r{<siteinfo\b[^>]*>(.*?)</siteinfo>}m, 1].to_s
-      siteinfo[%r{<case>\s*(first-letter|case-sensitive)\s*</case>}, 1] || "first-letter"
+      SiteInfo.parse(Wp2txt.decompress_bz2(File.binread(@multistream_path, header_end))).case_rule
     end
 
     # Scan a batch of [offset, next_offset] stream pairs.
@@ -740,18 +740,11 @@ module Wp2txt
         offset_pairs.each do |offset, next_offset|
           f.seek(offset)
           data = next_offset ? f.read(next_offset - offset) : f.read
-          xml = decompress_bz2(data)
+          xml = Wp2txt.decompress_bz2(data, offset: offset)
           xml.scan(PAGE_BLOCK_REGEX) { scan_page(::Regexp.last_match(1), out) }
         end
       end
       out
-    end
-
-    def self.decompress_bz2(data)
-      stdout, status = Open3.capture2("bzcat", stdin_data: data)
-      raise "bzcat failed (exit #{status.exitstatus})" unless status.success?
-
-      stdout.force_encoding(Encoding::UTF_8)
     end
 
     def self.scan_page(block, out)
@@ -779,8 +772,8 @@ module Wp2txt
 
       out[:pages] << [page_id, title, ns, redirect_to, text.length]
 
-      categories = text.scan(CATEGORY_REGEX)
-                       .map { |c| MetadataIndex.normalize_category(c[0]) }
+      categories = Wp2txt.category_names(text)
+                       .map { |c| MetadataIndex.normalize_category(c) }
                        .reject(&:empty?).uniq
       if ns == MetadataIndex::NS_CATEGORY
         child = MetadataIndex.normalize_category(title.sub(/\A[^:]+:/, ""))

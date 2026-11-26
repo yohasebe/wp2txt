@@ -190,6 +190,36 @@ RSpec.describe "Wp2txt Regex Patterns" do
     end
   end
 
+  describe ".category_names" do
+    it "reads the name without the sort key" do
+      expect(Wp2txt.category_names("[[Category:Science|Physics]] [[ Kategorie : Wissenschaft ]]"))
+        .to eq ["Science", "Wissenschaft"]
+    end
+
+    it "does not take a link that only shows a category" do
+      text = "[[:Category:Science]] [[:en:Category:Polish painters|Category:Polish painters{{Fontsize|75%|(en)}}]]"
+      expect(Wp2txt.category_names(text)).to eq []
+    end
+
+    it "does not take a namespace name written outside a link" do
+      expect(Wp2txt.category_names("{{unbulleted list|CT:{{Start date|1979}}}} |Category:Science]]")).to eq []
+    end
+
+    it "leaves out a template that sets the sort key, and a name holding any other template" do
+      expect(Wp2txt.category_names("[[Category:Actors{{DEFAULTSORT:}}]] [[Category:A{{DEFAULTSORT:{{PAGENAME}}}}]]"))
+        .to eq ["Actors", "A"]
+      expect(Wp2txt.category_names("[[Category:Alpha_{{PAGENAME}}]] [[Category:{{PAGENAME}}]]")).to eq []
+    end
+
+    it "reads {{!}} as the bar before the sort key" do
+      expect(Wp2txt.category_names("[[Category:Before{{!}}After]]")).to eq ["Before"]
+    end
+
+    it "does not take a link broken across lines or not closed" do
+      expect(Wp2txt.category_names("[[\nCategory:Split]] [[Category:\nBeta]] [[Category:Open|sort")).to eq []
+    end
+  end
+
   describe "IN_LINK_REGEX" do
     it "matches wikilinks on their own line" do
       expect("[[Article]]").to match(in_link_regex)

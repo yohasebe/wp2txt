@@ -61,6 +61,10 @@ module Wp2txt
               type: String, short: "-L"
           opt :articles, "Specific article titles to extract (comma-separated, requires --lang)",
               type: String, short: "-A"
+          opt :articles_file, "File of article titles to extract, one per line (requires --lang)",
+              type: String
+          opt :no_follow_redirects, "Extract redirect pages themselves instead of the articles they point to",
+              default: false
           opt :from_category, "Extract articles from Wikipedia category (requires --lang)",
               type: String, short: "-G"
           opt :depth, "Subcategory recursion depth for --from-category (0 = no recursion)",
@@ -69,8 +73,12 @@ module Wp2txt
               default: false, short: "-y"
           opt :dry_run, "Preview category extraction without downloading",
               default: false
-          opt :update_cache, "Force refresh of cached dump files",
+          opt :allow_incomplete_category, "Extract what was listed when a category cannot be listed in full",
+              default: false
+          opt :update_cache, "Check for the newest dump version now instead of using the one checked recently",
               default: false, short: "-U"
+          opt :dump_date, "Use the dump of this date (YYYYMMDD) instead of the newest (requires --lang)",
+              type: :string
 
           # Output options
           opt :output_dir, "Path to output directory",
@@ -227,31 +235,6 @@ module Wp2txt
           Optimist.die "Cannot specify both --input and --lang"
         end
 
-        # --articles requires --lang
-        if opts[:articles] && opts[:lang].nil?
-          Optimist.die "--articles requires --lang"
-        end
-
-        # --articles cannot be used with --input
-        if opts[:articles] && opts[:input]
-          Optimist.die "--articles cannot be used with --input"
-        end
-
-        # --from-category requires --lang
-        if opts[:from_category] && opts[:lang].nil?
-          Optimist.die "--from-category requires --lang"
-        end
-
-        # --from-category cannot be used with --input
-        if opts[:from_category] && opts[:input]
-          Optimist.die "--from-category cannot be used with --input"
-        end
-
-        # --from-category cannot be used with --articles
-        if opts[:from_category] && opts[:articles]
-          Optimist.die "--from-category cannot be used with --articles"
-        end
-
         # --depth must be >= 0
         if opts[:depth] < 0
           Optimist.die :depth, "must be 0 or greater"
@@ -261,6 +244,8 @@ module Wp2txt
         if opts[:depth] > 3
           warn "Warning: --depth > 3 may result in a very large number of articles"
         end
+
+        validate_targeted_extraction!(opts)
 
         # --dry-run only makes sense with --from-category
         if opts[:dry_run] && opts[:from_category].nil?
@@ -275,6 +260,11 @@ module Wp2txt
         # Validate --input exists
         if opts[:input] && !File.exist?(opts[:input])
           Optimist.die :input, "file does not exist"
+        end
+
+        if opts[:dump_date]
+          Optimist.die :dump_date, "must be a date as YYYYMMDD" unless opts[:dump_date].match?(/\A\d{8}\z/)
+          Optimist.die "--dump-date requires --lang" unless opts[:lang]
         end
 
         # Validate language code
@@ -452,6 +442,38 @@ module Wp2txt
       def parse_article_list(articles_str)
         return [] if articles_str.nil? || articles_str.empty?
         articles_str.split(",").map(&:strip).reject(&:empty?)
+      end
+
+      # Options of the targeted extraction modes (--articles, --articles-file,
+      # --from-category): which need one of them, and which cannot go with them
+      TARGETED_MODES = %i[articles articles_file from_category].freeze
+      TARGETED_OPTIONS = %i[no_follow_redirects].freeze
+      CATEGORY_OPTIONS = %i[allow_incomplete_category].freeze
+      WHOLE_DUMP_OPTIONS = %i[section_stats ractor no_turbo build_index find_articles search fts_optimize
+                              import_langlinks import_page_props count_links].freeze
+
+      def validate_targeted_extraction!(opts)
+        flag = ->(key) { "--#{key.to_s.tr('_', '-')}" }
+        modes = TARGETED_MODES.select { |key| opts[key] }
+        Optimist.die "#{modes.map(&flag).join(', ')} cannot be combined" if modes.size > 1
+        modes.each do |key|
+          Optimist.die "#{flag.(key)} requires --lang" unless opts[:lang]
+          Optimist.die "#{flag.(key)} cannot be used with --input" if opts[:input]
+        end
+        if opts[:articles_file] && !File.file?(opts[:articles_file])
+          Optimist.die :articles_file, "file does not exist"
+        end
+        TARGETED_OPTIONS.each do |key|
+          Optimist.die "#{flag.(key)} requires #{TARGETED_MODES.map(&flag).join(', ')}" if opts[key] && modes.empty?
+        end
+        CATEGORY_OPTIONS.each do |key|
+          Optimist.die "#{flag.(key)} requires --from-category" if opts[key] && !opts[:from_category]
+        end
+        return if modes.empty?
+
+        WHOLE_DUMP_OPTIONS.each do |key|
+          Optimist.die "#{flag.(key)} cannot be used with #{flag.(modes.first)}" if opts[key]
+        end
       end
 
       # Check if a language code is valid

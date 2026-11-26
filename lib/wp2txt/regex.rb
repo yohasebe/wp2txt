@@ -252,10 +252,30 @@ module Wp2txt
   # For incomplete File/Image links (opened but not closed)
   CLEANUP_FILE_INCOMPLETE_REGEX = Regexp.new('\[\[(?:' + FILE_NAMESPACES + '):[^\]]*\|?\s*$', Regexp::IGNORECASE | Regexp::MULTILINE)
 
-  # Category regex - captures category name without sortkey
-  # [[Category:Name|sortkey]] -> captures only "Name" (not "Name|sortkey")
-  # The (?:[^\|\]\}]*) captures the category name up to | or ] or }
-  CATEGORY_REGEX = Regexp.new('[\{\[\|\b](?:' + CATEGORY_NAMESPACES + ')\s*:([^\|\]\}]+)[\|\]\}]', Regexp::IGNORECASE)
+  # A category the page belongs to: [[Category:Name]] or [[Category:Name|sortkey]],
+  # capturing "Name". A link that only shows a category ([[:Category:Name]],
+  # [[:en:Category:Name|...]]) is not one. Templates written in the name stay
+  # in the capture; category_names reads them. A link broken across lines or
+  # not closed puts the page in no category
+  CATEGORY_TEMPLATE = '\{\{(?:[^\{\}\n]|\{\{[^\{\}\n]*\}\})*\}\}'
+  CATEGORY_REGEX = Regexp.new('\[\[[ \t]*(?:' + CATEGORY_NAMESPACES + ')[ \t]*:((?:[^\|\[\]\{\}\n]|' + CATEGORY_TEMPLATE +
+                              ')+)(?:\|[^\[\]\n]*)?\]\]', Regexp::IGNORECASE)
+  # Templates in a category name that show nothing: the sort key set for the page
+  CATEGORY_SILENT_TEMPLATE = /\{\{\s*(?:DEFAULTSORT|DEFAULTSORTKEY|DEFAULTCATEGORYSORT)\s*:(?:[^{}]|\{\{[^{}]*\}\})*\}\}/i
+
+  # Names of the categories a text assigns, in order. {{!}} ends the name as
+  # "|" does; a template that sets the sort key shows nothing in it, and a name
+  # holding any other template (one that shows the page's name, say) is left
+  # out rather than read wrong
+  def self.category_names(text)
+    text.gsub(/\{\{\s*!\s*\}\}/, "|").scan(CATEGORY_REGEX).filter_map do |(name)|
+      name = name.gsub(CATEGORY_SILENT_TEMPLATE, "")
+      next if name.include?("{{")
+
+      name = name.strip
+      name unless name.empty?
+    end
+  end
 
   ESCAPE_NOWIKI_REGEX = Regexp.new('<nowiki>(.*?)<\/nowiki>', Regexp::MULTILINE)
   UNESCAPE_NOWIKI_REGEX = Regexp.new('<nowiki\-(\d+?)>')

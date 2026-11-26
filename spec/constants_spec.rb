@@ -23,10 +23,6 @@ RSpec.describe "Wp2txt Constants" do
       expect(Wp2txt::DEFAULT_DUMP_EXPIRY_DAYS).to eq(30)
     end
 
-    it "defines DEFAULT_CATEGORY_CACHE_EXPIRY_DAYS" do
-      expect(Wp2txt::DEFAULT_CATEGORY_CACHE_EXPIRY_DAYS).to eq(7)
-    end
-
   end
 
   describe "Network Settings" do

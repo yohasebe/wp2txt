@@ -30,9 +30,10 @@ module Wp2txt
     # Write formatted article to output
     # Thread-safe for parallel processing
     # @param content [String, Hash] Content to write (String for text, Hash for JSON)
+    # @return [Boolean] false when there was nothing to write
     # @raise [Wp2txt::FileIOError] on disk full or other I/O errors
     def write(content)
-      return if content.nil? || (content.is_a?(String) && content.strip.empty?)
+      return false if content.nil? || (content.is_a?(String) && content.strip.empty?)
 
       @mutex.synchronize do
         ensure_file_open
@@ -43,6 +44,7 @@ module Wp2txt
 
         rotate_file_if_needed
       end
+      true
     rescue Errno::ENOSPC
       close_on_error
       raise Wp2txt::FileIOError, "Disk full: cannot write to output directory '#{@output_dir}'"
