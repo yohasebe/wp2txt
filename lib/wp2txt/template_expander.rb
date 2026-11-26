@@ -159,6 +159,15 @@ module Wp2txt
       Wp2txt::CITATION_TEMPLATE_REGEX.match?(content) || Wp2txt::REMOVE_TEMPLATES_REGEX.match?(content)
     end
 
+    # A template shown as a block marker ([INFOBOX], [REFERENCES]) that shows
+    # no text of its own is left to the markers
+    def left_to_marker?(name, definition)
+      return false unless definition["p"].to_s.empty?
+
+      @block_marker_templates ||= Wp2txt::BLOCK_MARKERS.flat_map { |type| Wp2txt::MARKER_PATTERNS.dig(type, :templates) || [] }
+      @block_marker_templates.any? { |regex| regex.match?("{{#{name.strip}") }
+    end
+
     def text_renderer
       @text_renderer ||= Object.new.extend(Wp2txt)
     end
@@ -171,7 +180,8 @@ module Wp2txt
       # citations and templates removed by rule stay removed. Templates in
       # the arguments are expanded first, once the arguments are split, as
       # the pattern may depend on their values (a language code)
-      if @lang && (definition = TemplatePatterns.lookup(@lang, parts[0])) && !removed_by_rule?(content)
+      if @lang && (definition = TemplatePatterns.lookup(@lang, parts[0])) && !removed_by_rule?(content) &&
+         !left_to_marker?(parts[0], definition)
         args = parts[1..].map { |part| part.include?("{{") ? expand(part) : part }
         text = TemplatePatterns.render(definition, TemplateArgs.parse(args))
         return text if text

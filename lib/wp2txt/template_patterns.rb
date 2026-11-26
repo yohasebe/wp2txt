@@ -43,8 +43,8 @@ module Wp2txt
     # (an argument missing or empty) or with a code not among those it was
     # learned from. A call with a named argument the template is known to show
     # or to be shown otherwise with is shown by the pattern learned with that
-    # argument, where the call gives no other, or else as the values shown,
-    # each once
+    # argument, where the call gives no other and the pattern fits it, or else
+    # by its pattern followed by the values of those the template shows, each once
     # @param definition [Hash] from lookup
     # @param args [TemplateArgs]
     # @return [String, nil]
@@ -80,12 +80,38 @@ module Wp2txt
 
       # Learned with the arguments the pattern shows, those not given left empty
       with = definition.dig("with", given[0]) if given.size == 1
-      with = nil if with && pattern != definition["p"] && !(pattern.scan(/\{\d+\}/) - with.scan(/\{\d+\}/)).empty?
-      return fill(definition, args, with) if with
-      # Settings that show no value of their own, together: the pattern as without them
-      return fill(definition, args, pattern) if (changing & definition.fetch("shows", [])).empty?
+      return fill(definition, args, with) if with && with_fits?(definition, args, pattern, with, given[0])
 
-      shown_values(definition, args, pattern)
+      # Otherwise the pattern, followed by the values of those it shows that
+      # hold a word or a number (a separator such as "、" holds neither)
+      text = fill(definition, args, pattern)
+      shown = definition.fetch("shows", [])
+      values = args.named.select { |name, _| changing.include?(name) && shown.include?(name) }.values
+      values.map { |value| value.to_s.strip }.select { |value| value.match?(/[\p{L}\p{N}]/) }.each do |value|
+        text = "#{text} #{value}".strip unless link_text(text).include?(link_text(value))
+      end
+      text
+    end
+
+    # Text with each link as the text it shows, to tell a value already shown
+    def link_text(text)
+      text.gsub(/\[\[(?:[^\[\]|]*\|)?([^\[\]|]*)\]\]/, '\1')
+    end
+
+    # Whether the pattern learned with a named argument shows the call: it
+    # keeps the arguments of the call's pattern unless it shows the named one
+    # in their place (for a call of fewer arguments, it keeps them whatever it
+    # shows), and an argument the call leaves empty is not joined to its text
+    def with_fits?(definition, args, pattern, with, name)
+      slots = with.scan(/\{(\d+)\}/).flatten
+      keeps = (pattern.scan(/\{(\d+)\}/).flatten - slots).empty?
+      return false unless keeps || (pattern == definition["p"] && with.include?("{#{name}}"))
+
+      slots.none? do |slot|
+        next false unless slot_value(definition, args, slot).strip.empty?
+
+        with.scan(/(.)?\{#{slot}\}(.)?/).flatten.compact.any? { |c| !c.match?(/[\s{}()\[\]（）「」【】]/) }
+      end
     end
 
     # The named arguments a call gives in place of its arguments: for each
@@ -109,17 +135,6 @@ module Wp2txt
     # Named arguments known to be shown or to change the text
     def known_named(definition)
       definition.fetch("shows", []) + definition.fetch("with", {}).keys
-    end
-
-    # The values a template shows, each once and without its own text: the
-    # arguments in its pattern, in the pattern's order, then the named
-    # arguments it shows, in the call's order
-    def shown_values(definition, args, pattern)
-      slots = pattern.scan(/\{(\d+)\}/).flatten.map { |slot| slot_value(definition, args, slot) }
-      shown = definition.fetch("shows", [])
-      named = args.named.select { |name, _| shown.include?(name) }.values
-      values = (slots + named).map { |value| value.to_s.strip }.reject(&:empty?).uniq
-      values.empty? ? nil : values.join(" ")
     end
 
     def fill(definition, args, pattern)

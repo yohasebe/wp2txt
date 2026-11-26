@@ -26,7 +26,11 @@ RSpec.describe Wp2txt::TemplatePatterns do
             "Some langs" => { "code_arg" => 1, "p" => "{2}", "n" => 2, "codes" => %w[de grc] },
             "Zh" => { "p" => "Chinese: {1}", "replaces" => { "s" => "1", "t" => "1" }, "ignores" => %w[link],
                       "with" => { "lit" => "Chinese: {1}, lit. {lit}", "lc" => "chinese: {1}", "sm" => "Chinese: {1}" },
-                      "off" => { "lc" => %w[no NO] }, "shows" => %w[s t lit rm] },
+                      "off" => { "lc" => %w[no NO] }, "shows" => %w[s t lit rm sep] },
+            "Auy" => { "p" => "{1}, {2}", "with" => { "bio" => "{1}" } },
+            "Enlink" => { "p" => "({3}:{2})", "p2" => "({2})", "with" => { "p" => "{3}:{2}" } },
+            "Infobox thing" => { "p" => "" },
+            "Infobox thing/link" => { "p" => "{1}" },
             "Box" => { "p" => "" },
             "Range" => { "p" => "{1} {2}{3}", "p2" => "{1} {2}", "with" => { "to" => "{1} to {to} {2}{3}", "alt" => "{alt}" },
                          "shows" => %w[to alt] }
@@ -115,15 +119,29 @@ RSpec.describe Wp2txt::TemplatePatterns do
       expect(render("xx", "Zh", "字", "lc=yes")).to eq("chinese: 字")
     end
 
-    it "keeps the values shown, each once, where no pattern has the named arguments given" do
-      expect(render("xx", "Zh", "字", "rm=zi", "lit=word")).to eq("字 zi word")
-      expect(render("xx", "Zh", "s=字", "lit=word")).to eq("字 word")
-      expect(render("xx", "Zh", "s=字", "rm=字")).to eq("字")
+    it "follows the pattern with the values shown, each once, where no pattern has the named arguments given" do
+      expect(render("xx", "Zh", "字", "rm=zi", "lit=word")).to eq("Chinese: 字 zi word")
+      expect(render("xx", "Zh", "s=字", "lit=word")).to eq("Chinese: 字 word")
+      expect(render("xx", "Zh", "s=字", "rm=字")).to eq("Chinese: 字")
     end
 
     it "keeps each value given in place of the same argument" do
-      expect(render("xx", "Zh", "s=字", "t=體")).to eq("字 體")
-      expect(render("xx", "Zh", "s=字", "t=體", "rm=zi")).to eq("字 體 zi")
+      expect(render("xx", "Zh", "s=字", "t=體")).to eq("Chinese: 字 體")
+      expect(render("xx", "Zh", "s=字", "t=體", "rm=zi")).to eq("Chinese: 字 體 zi")
+      expect(render("xx", "Zh", "s=字", "t=[[字]]")).to eq("Chinese: 字")
+    end
+
+    it "does not add a value that holds no word or number" do
+      expect(render("xx", "Zh", "字", "rm=zi", "sep=、")).to eq("Chinese: 字 zi")
+    end
+
+    it "does not use a pattern learned with a named argument that leaves out an argument without showing its own" do
+      expect(render("xx", "Auy", "Vent.", "1807", "bio=bot")).to eq("Vent., 1807")
+    end
+
+    it "does not use a pattern learned with a named argument where an argument the call leaves empty is joined to its text" do
+      expect(render("xx", "Enlink", "Resident (title)", "Resident", "p=off")).to eq("(Resident)")
+      expect(render("xx", "Enlink", "Handwerksordnung", "Gesetz", "de", "p=off")).to eq("de:Gesetz")
     end
 
     it "uses the pattern for settings given together that show no value of their own" do
@@ -201,6 +219,17 @@ RSpec.describe Wp2txt::TemplatePatterns do
 
     it "keeps citations removed, whatever the patterns say" do
       expect(Wp2txt::TemplateExpander.new(lang: "xx").expand("a{{Cite web|x}}b")).to eq("ab")
+    end
+
+    it "leaves a template shown as a block marker to the markers" do
+      expect(Wp2txt::TemplateExpander.new(lang: "xx", preserve_unknown: true).expand("a{{Infobox thing|name=x}}b"))
+        .to eq("a{{Infobox thing|name=x}}b")
+    end
+
+    it "uses the pattern of a template named like a block that shows text, and of one holding a block" do
+      expander = Wp2txt::TemplateExpander.new(lang: "xx", preserve_unknown: true)
+      expect(expander.expand("a{{Infobox thing/link|Album}}b")).to eq("aAlbumb")
+      expect(expander.expand("a{{Auy|Vent.|1807|note={{Infobox thing}}}}b")).to eq("aVent., 1807b")
     end
 
     it "leaves a call the pattern does not tell to the other rules" do
