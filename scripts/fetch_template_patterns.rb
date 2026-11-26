@@ -34,7 +34,6 @@ OUTPUT = File.expand_path("../lib/wp2txt/data/template_patterns.json", __dir__)
 
 # Markers stand for arguments; upper case survives templates that capitalize
 MARKERS = { "1" => "ZQXA", "2" => "ZQXB", "3" => "ZQXC", "4" => "ZQXD" }.freeze
-LABEL_MARKER = "ZQXL"
 # Named arguments that commonly replace the text shown
 LABEL_PARAMS = %w[label lt text].freeze
 NUMBER_MARKER = "7351"
@@ -154,6 +153,8 @@ def segment_text(html)
   # Hidden from readers (data for machines, such as a date in ISO form beside
   # the one shown), whatever element holds it
   doc.css("[style]").each { |node| node.remove if hidden?(node["style"]) }
+  # Shown only in an edit preview, as the parse API is
+  doc.css(".preview-warning").remove
   return nil if doc.css("[class]").any? { |node| node["class"].match?(/\b(error|scribunto-error)\b/) }
   blocks = doc.css(BLOCK_ELEMENTS)
   unless blocks.empty?
@@ -179,6 +180,8 @@ end
 # text that shows at least one of them
 def pattern_of(text, markers, name: nil, namespaces: @namespaces || [])
   return nil unless text.is_a?(String) && !text.empty?
+  # Braces of the text itself would be read as slots
+  return nil if text.match?(/[{}]/)
 
   pattern = text.dup
   found = false
@@ -192,15 +195,15 @@ def pattern_of(text, markers, name: nil, namespaces: @namespaces || [])
   # A marker changed on the way (lower-cased into an error, say): not passed through as written
   return nil if pattern.match?(/zqx[a-z]/i)
 
-  fixed = pattern.gsub(/\{\w+\}/, "")
+  fixed = pattern.gsub(/\{[^{}]+\}/, "")
   return nil if fixed.size > MAX_FIXED_TEXT
   # Digits neither given nor in the template's name are computed (a date of the
   # day the pattern was learned, an image size): the pattern would show them for
   # any argument. Those of the name ({{2e|voix}}: 2e voix) are written in the
   # call: each run of digits in the fixed text is one of the name's, as often
-  return nil unless digit_runs(pattern.split(/\{\w+\}/).join(" ")).all? { |run, n| digit_runs(name.to_s)[run] >= n }
+  return nil unless digit_runs(pattern.split(/\{[^{}]+\}/).join(" ")).all? { |run, n| digit_runs(name.to_s)[run] >= n }
   # Markup or styling shown as text means the call did not render as meant
-  return nil if fixed.match?(MARKUP_TEXT) || pattern.match?(/\[\{\w+\}/) || !balanced_brackets?(fixed)
+  return nil if fixed.match?(MARKUP_TEXT) || pattern.match?(/\[\{[^{}]+\}/) || !balanced_brackets?(fixed)
   # A page name shown as text (a link to a template or file that is missing)
   return nil if namespaces.any? { |ns| pattern.include?("#{ns}:") }
 
@@ -329,28 +332,7 @@ def learn(lang, names = nil)
   # template that shows only the year would drop the rest of a date
   left_out_shown(lang, learned.reject { |name, d| numeric.include?(name) || d["p"].empty? }).each { |name| learned.delete(name) }
 
-  # Named arguments that replace the displayed text
-  LABEL_PARAMS.each do |param|
-    names_now = learned.reject { |_, d| d["n"] }.keys
-    calls = names_now.map do |name|
-      args = MARKERS.values_at("1", "2", "3")
-      args[learned[name]["code_arg"] - 1] = "de" if learned[name]["code_arg"]
-      call(name, args + ["#{param}=#{LABEL_MARKER}"])
-    end
-    render(lang, calls).zip(names_now).each do |text, name|
-      code_arg = learned[name]["code_arg"]
-      markers = slots((1..3).to_a - [code_arg].compact).merge(param => LABEL_MARKER)
-      p = pattern_of(text, markers, name: name)
-      next unless p&.include?("{#{param}}")
-
-      # Record which argument the named one is shown in place of, so it
-      # combines with the pattern for any language code
-      base = learned[name]["by_code"]&.dig("de") || learned[name]["p"]
-      slot = base.scan(/\{(\w+)\}/).flatten.find { |s| base.sub("{#{s}}", "{#{param}}") == p }
-      learned[name]["replaces"] = (learned[name]["replaces"] || {}).merge(param => slot) if slot
-    end
-  end
-
+  learn_named(lang, learned.reject { |_, d| d["p"].empty? })
   learn_fallbacks(lang, learned.reject { |_, d| d["n"] })
   # Shown as nothing inline, so that no argument of theirs is taken for text
   (blank - learned.keys).each { |name| learned[name] = { "p" => "" } }
@@ -460,10 +442,197 @@ def learn_codes(lang, name, code_arg, count = 3)
     return entry
   end
 
-  fallback = common.scan(/\{\w+\}/).join(" ")
+  fallback = common.scan(/\{[^{}]+\}/).join(" ")
   entry = { "code_arg" => code_arg, "p" => by_code.values.uniq.size == 1 ? common : fallback }
   entry["by_code"] = by_code.reject { |_, p| p == entry["p"] } if by_code.values.uniq.size > 1
   entry
+end
+
+# The call a pattern was learned from: as many arguments as it was learned
+# with, a number first for one learned from a number, "de" for a code
+def base_args(definition)
+  return [NUMBER_MARKER, MARKERS["2"]].first(definition["n"]) if definition["n"] && !definition["code_arg"]
+
+  args = MARKERS.values_at(*(1..(definition["n"] || 3)).map(&:to_s))
+  args[definition["code_arg"] - 1] = "de" if definition["code_arg"]
+  args
+end
+
+# The markers of that call, by the argument they stand for
+def base_markers(definition)
+  return { "1" => NUMBER_MARKER, "2" => MARKERS["2"] }.first(definition["n"]).to_h if definition["n"] && !definition["code_arg"]
+
+  slots((1..(definition["n"] || 3)).to_a - [definition["code_arg"]].compact)
+end
+
+# The text a pattern shows for the call it was learned from, with one
+# argument given another value
+def shown_with(pattern, markers, param, value)
+  pattern.gsub(/\{([^{}]+)\}/) { ::Regexp.last_match(1) == param ? value : markers[::Regexp.last_match(1)] }
+end
+
+# Named arguments a template reads: those its source takes ({{{name|...}}})
+# and those its TemplateData documents, by template
+def parameter_names(lang, names)
+  found = names.to_h { |name| [name, []] }
+  names.each_slice(50) do |slice|
+    titles = slice.map { |n| "Template:#{n}" }
+    body = request(lang, { action: "query", prop: "revisions", rvprop: "content", rvslots: "main", redirects: 1,
+                           titles: titles.join("|") }, post: true)
+    back = requested_titles(body.fetch("query", {}), slice)
+    (body.dig("query", "pages") || []).each do |page|
+      params = source_params(page.dig("revisions", 0, "slots", "main", "content").to_s)
+      back[page["title"]]&.each { |name| found[name].concat(params) }
+    end
+    body = request(lang, { action: "templatedata", redirects: 1, titles: titles.join("|") }, post: true)
+    back = requested_titles(body, slice)
+    pages = body["pages"] || {}
+    (pages.is_a?(Hash) ? pages.values : pages).each do |page|
+      params = (page["params"] || {}).flat_map { |param, spec| [param, *Array(spec["aliases"])] }
+      back[page["title"]]&.each { |name| found[name].concat(params) }
+    end
+  end
+  found.transform_values { |list| list.map(&:strip).uniq.reject { |param| param.empty? || param.match?(/\A\d+\z/) } }
+end
+
+# Template names by the title the API answered with, after it normalized and
+# followed redirects: several, where names redirect to one template
+def requested_titles(body, names)
+  steps = (body["normalized"] || []) + (body["redirects"] || [])
+  names.group_by do |name|
+    title = "Template:#{name}"
+    steps.each { |step| title = step["to"] if step["from"] == title }
+    title
+  end
+end
+
+def source_params(source)
+  source = source.gsub(/<!--.*?-->/m, "").gsub(%r{<noinclude>.*?</noinclude>}m, "")
+  source.scan(/\{\{\{\s*([^{}|\n]+?)\s*(?=\||\}\}\})/).flatten
+end
+
+NAMED_MARKER = "ZQXN"
+# Values tried besides the marker, as a template may read a setting as on or off
+FLAG_VALUES = %w[y no].freeze
+# Other ways of writing off, tried where "no" turns an argument off
+OFF_VALUES = %w[n NO No false 0 off].freeze
+MAX_NAMES = 40
+# One marker per named argument, for the calls that give them all at once
+NAME_MARKERS = ("A".."Z").flat_map { |a| ["ZQXQ#{a}", "ZQXZ#{a}"] }.first(MAX_NAMES).freeze
+
+# What each named argument does to the call a pattern was learned from, each
+# given alone with a marker, "y" and "no":
+# - ignores: the text is the same for all three
+# - replaces: the marker is shown in place of an argument (as label= is)
+# - with: the pattern of a call giving it alone, where the marker is shown as
+#   written (and "y", or a number, in its place alike), or where the text
+#   changes alike for all three, or for the marker and "y" while "no" changes
+#   nothing; "no" and the other ways of writing off that change nothing so
+#   are its values read as off (off)
+# - shows: the marker is shown, alone or beside the others given at once
+#   (with and without the positional arguments), as {{jpn|kana=...|rm=...}}
+#   shows rm; one shown so changes something after all
+# A name not tried, or not told, is in none of them
+def learn_named(lang, learned)
+  names = parameter_names(lang, learned.keys)
+  tried = learned.to_h do |name, d|
+    known = d.fetch("replaces", {}).keys
+    [name, (LABEL_PARAMS + names[name]).uniq.reject { |param| known.include?(param) }.first(MAX_NAMES)]
+  end
+  values = [NAMED_MARKER, *FLAG_VALUES]
+  probes = tried.flat_map { |name, params| params.product(values).map { |param, value| [name, param, value] } }
+  bases = learned.keys.zip(render(lang, learned.map { |name, d| call(name, base_args(d)) })).to_h
+  texts = render(lang, probes.map { |name, param, value| call(name, base_args(learned[name]) + ["#{param}=#{value}"]) })
+  results = Hash.new { |h, k| h[k] = Hash.new { |hh, kk| hh[kk] = {} } }
+  probes.zip(texts).each { |(name, param, value), text| results[name][param][value] = text }
+
+  typed = [] # shown, but "y" did not show in its place: tried again with a number
+  off = []   # "no" changes nothing: tried with the other ways of writing off
+  results.each do |name, by_param|
+    d = learned[name]
+    base = bases[name]
+    next unless base.is_a?(String) && !base.empty?
+
+    markers = base_markers(d)
+    by_param.each do |param, texts_of|
+      marked, yes, no = texts_of.values_at(*values)
+      if [marked, yes, no].all?(base)
+        (d["ignores"] ||= []) << param
+      elsif marked.is_a?(String) && marked.include?(NAMED_MARKER)
+        (d["shows"] ||= []) << param
+        # Shown where an argument's marker was, the rest of the text as it was
+        slot = markers.find do |_, marker|
+          base.scan(marker).size == 1 && marked == base.sub(marker, NAMED_MARKER) && yes == base.sub(marker, "y")
+        end&.first
+        if slot && (d.dig("by_code", "de") || d["p"]).include?("{#{slot}}")
+          d["replaces"] = (d["replaces"] || {}).merge(param => slot)
+          next
+        end
+
+        p = pattern_of(marked, markers.merge(param => NAMED_MARKER), name: name)
+        next unless p&.include?("{#{param}}") && !needs_value?(p)
+
+        yes == shown_with(p, markers, param, "y") ? learn_shown(d, param, p) : typed << [name, param, p]
+      elsif marked.is_a?(String) && yes == marked && !d["by_code"] && (p = pattern_of(marked, markers, name: name)) &&
+            !needs_value?(p) && [marked, base].include?(no)
+        (d["with"] ||= {})[param] = p
+        off << [name, param] if no == base
+      end
+    end
+  end
+
+  render(lang, typed.map { |name, param, _| call(name, base_args(learned[name]) + ["#{param}=#{NUMBER_CHECK}"]) })
+    .zip(typed).each do |text, (name, param, p)|
+    learn_shown(learned[name], param, p) if text == shown_with(p, base_markers(learned[name]), param, NUMBER_CHECK)
+  end
+  off.each { |name, param| (learned[name]["off"] ||= {})[param] = ["no"] }
+  off_probes = off.product(OFF_VALUES)
+  render(lang, off_probes.map { |(name, param), value| call(name, base_args(learned[name]) + ["#{param}=#{value}"]) })
+    .zip(off_probes).each do |text, ((name, param), value)|
+    learned[name]["off"][param] << value if text == bases[name]
+  end
+
+  learn_shown_together(lang, learned, tried)
+  learned.each_value do |d|
+    d["ignores"] -= d["shows"] if d["ignores"] && d["shows"]
+    d.delete("ignores") if d["ignores"]&.empty?
+  end
+end
+
+# A named argument shown as written: in place of an argument, so it combines
+# with the pattern for any code, or with a pattern of its own
+def learn_shown(definition, param, pattern)
+  base = definition.dig("by_code", "de") || definition["p"]
+  slot = base.scan(/\{([^{}]+)\}/).flatten.find { |s| base.sub("{#{s}}", "{#{param}}") == pattern }
+  if slot
+    definition["replaces"] = (definition["replaces"] || {}).merge(param => slot)
+  elsif !definition["by_code"]
+    (definition["with"] ||= {})[param] = pattern
+  end
+end
+
+# Names shown only beside others, or only where an argument they stand in for
+# is not given: all the names tried at once, with and without the positional
+# arguments. Where those fail (one takes only an identifier), the names that
+# changed nothing are given one by one, without the positional arguments
+def learn_shown_together(lang, learned, tried)
+  together = learned.keys.select { |name| learned[name]["shows"] || learned[name]["ignores"] }
+  given = ->(params) { params.each_with_index.map { |param, i| "#{param}=#{NAME_MARKERS[i]}" } }
+  calls = together.flat_map do |name|
+    [call(name, base_args(learned[name]) + given.(tried[name])), "{{#{name}|#{given.(tried[name]).join('|')}}}"]
+  end
+  failed = []
+  render(lang, calls).each_slice(2).zip(together).each do |texts, name|
+    failed << name unless texts.all? { |text| text.is_a?(String) }
+    texts.grep(String).each do |text|
+      tried[name].each_with_index { |param, i| (learned[name]["shows"] ||= []) << param if text.include?(NAME_MARKERS[i]) }
+    end
+  end
+  single = failed.flat_map { |name| (learned[name]["ignores"] || []).map { |param| [name, param] } }
+  render(lang, single.map { |name, param| "{{#{name}|#{param}=#{NAME_MARKERS[0]}}}" }).zip(single).each do |text, (name, param)|
+    (learned[name]["shows"] ||= []) << param if text.is_a?(String) && text.include?(NAME_MARKERS[0])
+  end
+  together.each { |name| learned[name]["shows"]&.uniq! }
 end
 
 # An argument left empty that the template fills from another one, as

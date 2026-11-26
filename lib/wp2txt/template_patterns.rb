@@ -40,8 +40,11 @@ module Wp2txt
     # the call shows: one learned from a number (n arguments, the first a
     # number) for a call with more arguments or other text first, and one
     # learned for a language code from n arguments for a call of another shape
-    # (an argument missing, empty or named) or with a code not among those it
-    # was learned from
+    # (an argument missing or empty) or with a code not among those it was
+    # learned from. A call with a named argument the template is known to show
+    # or to be shown otherwise with is shown by the pattern learned with that
+    # argument, where the call gives no other, or else as the values shown,
+    # each once
     # @param definition [Hash] from lookup
     # @param args [TemplateArgs]
     # @return [String, nil]
@@ -52,8 +55,10 @@ module Wp2txt
 
       if (limit = definition["n"])
         if code_arg
-          return nil if count != limit || !args.named.empty? || args.positional.any? { |v| v.to_s.strip.empty? }
+          return nil if count != limit || args.positional.any? { |v| v.to_s.strip.empty? }
           return nil if definition["codes"] && !definition["codes"].include?(args[code_arg].to_s.strip.downcase)
+          # Learned with no named argument: one not known to change nothing is not told
+          return nil unless (given_named(definition, args) - known_named(definition)).empty?
         elsif count > limit || !args[1].to_s.strip.match?(NUMBER)
           return nil
         end
@@ -64,6 +69,60 @@ module Wp2txt
       if code_arg
         pattern = definition.dig("by_code", args[code_arg].to_s.strip.downcase) || pattern
       end
+      return fill(definition, args, pattern) if pattern.empty?
+
+      replaces = definition.fetch("replaces", {})
+      # Those not known to change the text are not told, as with no named argument
+      given = given_named(definition, args) & (known_named(definition) + replaces.keys)
+      # Those standing in for an argument are shown by the pattern, one for each
+      changing = (given - standing_in(definition, args)) & known_named(definition)
+      return fill(definition, args, pattern) if changing.empty?
+
+      # Learned with the arguments the pattern shows, those not given left empty
+      with = definition.dig("with", given[0]) if given.size == 1
+      with = nil if with && pattern != definition["p"] && !(pattern.scan(/\{\d+\}/) - with.scan(/\{\d+\}/)).empty?
+      return fill(definition, args, with) if with
+      # Settings that show no value of their own, together: the pattern as without them
+      return fill(definition, args, pattern) if (changing & definition.fetch("shows", [])).empty?
+
+      shown_values(definition, args, pattern)
+    end
+
+    # The named arguments a call gives in place of its arguments: for each
+    # argument, the first of those standing in for it that has a value
+    def standing_in(definition, args)
+      definition.fetch("replaces", {}).reject { |param, _| args[param].to_s.empty? }
+                .group_by { |_, slot| slot }.map { |_, params| params[0][0] }
+    end
+
+    # Named arguments of a call, given a value, other than those that change
+    # nothing and those given a value the template reads as off
+    def given_named(definition, args)
+      ignores = definition.fetch("ignores", [])
+      off = definition.fetch("off", {})
+      args.named.reject do |name, value|
+        value = value.to_s.strip
+        value.empty? || ignores.include?(name) || off.fetch(name, []).include?(value)
+      end.keys
+    end
+
+    # Named arguments known to be shown or to change the text
+    def known_named(definition)
+      definition.fetch("shows", []) + definition.fetch("with", {}).keys
+    end
+
+    # The values a template shows, each once and without its own text: the
+    # arguments in its pattern, in the pattern's order, then the named
+    # arguments it shows, in the call's order
+    def shown_values(definition, args, pattern)
+      slots = pattern.scan(/\{(\d+)\}/).flatten.map { |slot| slot_value(definition, args, slot) }
+      shown = definition.fetch("shows", [])
+      named = args.named.select { |name, _| shown.include?(name) }.values
+      values = (slots + named).map { |value| value.to_s.strip }.reject(&:empty?).uniq
+      values.empty? ? nil : values.join(" ")
+    end
+
+    def fill(definition, args, pattern)
       # Each slot's value is put in as a token first, so that cleaning the
       # pattern's own brackets and spaces never touches what an argument holds
       values = []

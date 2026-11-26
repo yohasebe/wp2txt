@@ -23,7 +23,13 @@ RSpec.describe Wp2txt::TemplatePatterns do
             "Height" => { "p" => "{1} m", "n" => 1 },
             "Start date" => { "p" => "{1}", "n" => 1 },
             "Lang" => { "code_arg" => 1, "p" => "{2}", "n" => 2 },
-            "Some langs" => { "code_arg" => 1, "p" => "{2}", "n" => 2, "codes" => %w[de grc] }
+            "Some langs" => { "code_arg" => 1, "p" => "{2}", "n" => 2, "codes" => %w[de grc] },
+            "Zh" => { "p" => "Chinese: {1}", "replaces" => { "s" => "1", "t" => "1" }, "ignores" => %w[link],
+                      "with" => { "lit" => "Chinese: {1}, lit. {lit}", "lc" => "chinese: {1}", "sm" => "Chinese: {1}" },
+                      "off" => { "lc" => %w[no NO] }, "shows" => %w[s t lit rm] },
+            "Box" => { "p" => "" },
+            "Range" => { "p" => "{1} {2}{3}", "p2" => "{1} {2}", "with" => { "to" => "{1} to {to} {2}{3}", "alt" => "{alt}" },
+                         "shows" => %w[to alt] }
           },
           "aliases" => { "Lde" => "Lang-de" }
         }
@@ -82,6 +88,55 @@ RSpec.describe Wp2txt::TemplatePatterns do
     expect(render("xx", "Lang", "2=λόγος")).to be_nil
     expect(render("xx", "Some langs", "GRC", "λόγος")).to eq("λόγος")
     expect(render("xx", "Some langs", "fr", "mot")).to be_nil
+  end
+
+  describe "named arguments" do
+    it "uses the pattern where the named arguments change nothing, stand in for an argument, or are not known" do
+      expect(render("xx", "Zh", "字", "link=no")).to eq("Chinese: 字")
+      expect(render("xx", "Zh", "s=字")).to eq("Chinese: 字")
+      expect(render("xx", "Zh", "字", "lit=")).to eq("Chinese: 字")
+      expect(render("xx", "Zh", "字", "mode=x")).to eq("Chinese: 字")
+    end
+
+    it "uses the pattern learned with a named argument where the call gives no other, its last value" do
+      expect(render("xx", "Zh", "字", "lit=word")).to eq("Chinese: 字, lit. word")
+      expect(render("xx", "Zh", "字", "lit=old", "lit=new", "link=no")).to eq("Chinese: 字, lit. new")
+      expect(render("xx", "Zh", "字", "lit=word", "mode=x")).to eq("Chinese: 字, lit. word")
+    end
+
+    it "uses the pattern learned with a named argument for a call of fewer arguments, where it has their slots" do
+      expect(render("xx", "Range", "252", "to=381", "m")).to eq("252 to 381 m")
+      expect(render("xx", "Range", "2018", "alt=in 2018")).to eq("in 2018")
+    end
+
+    it "reads a setting given a value the template reads as off as off" do
+      expect(render("xx", "Zh", "字", "lc=no")).to eq("Chinese: 字")
+      expect(render("xx", "Zh", "字", "lc=NO")).to eq("Chinese: 字")
+      expect(render("xx", "Zh", "字", "lc=yes")).to eq("chinese: 字")
+    end
+
+    it "keeps the values shown, each once, where no pattern has the named arguments given" do
+      expect(render("xx", "Zh", "字", "rm=zi", "lit=word")).to eq("字 zi word")
+      expect(render("xx", "Zh", "s=字", "lit=word")).to eq("字 word")
+      expect(render("xx", "Zh", "s=字", "rm=字")).to eq("字")
+    end
+
+    it "keeps each value given in place of the same argument" do
+      expect(render("xx", "Zh", "s=字", "t=體")).to eq("字 體")
+      expect(render("xx", "Zh", "s=字", "t=體", "rm=zi")).to eq("字 體 zi")
+    end
+
+    it "uses the pattern for settings given together that show no value of their own" do
+      expect(render("xx", "Zh", "字", "lc=yes", "sm=y")).to eq("Chinese: 字")
+    end
+
+    it "does not render a code pattern learned from n arguments for a named argument not known to change nothing" do
+      expect(render("xx", "Lang", "grc", "λόγος", "italic=no")).to be_nil
+    end
+
+    it "shows nothing for a template shown only as blocks, whatever it is given" do
+      expect(render("xx", "Box", "x", "style=y")).to eq("")
+    end
   end
 
   it "does not take a number for a language code" do
