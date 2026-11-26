@@ -8,7 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 Entries were rewritten in August 2026 to describe what changed for people using
 wp2txt, rather than how it was implemented. The changes themselves are unaltered.
 
-## [Unreleased]
+## [2.5.0] - 2026-11-27
 
 - **`--articles` and `--from-category` fetch only the parts of the dump that hold the requested articles**: a few megabytes wherever the articles sit, kept in the cache for later runs. They used to fetch the dump from its start up to the last requested article, or all of it (about 25 GB for English)
 - **Targeted extraction no longer reports a missing article as extracted**: an article cut short by a broken download, a page the index named but the dump did not hold, and a redirect written in place of its article all counted as success. Every requested title now ends written, skipped by `--skip-empty`, or failed with a reason, and the exit code says which: 0 when nothing is missing, 2 when some titles failed, 1 when nothing could be written. If you scripted around the old exit codes, check them
