@@ -252,10 +252,21 @@ module Wp2txt
   # For incomplete File/Image links (opened but not closed)
   CLEANUP_FILE_INCOMPLETE_REGEX = Regexp.new('\[\[(?:' + FILE_NAMESPACES + '):[^\]]*\|?\s*$', Regexp::IGNORECASE | Regexp::MULTILINE)
 
-  # Category regex - captures category name without sortkey
-  # [[Category:Name|sortkey]] -> captures only "Name" (not "Name|sortkey")
-  # The (?:[^\|\]\}]*) captures the category name up to | or ] or }
-  CATEGORY_REGEX = Regexp.new('[\{\[\|\b](?:' + CATEGORY_NAMESPACES + ')\s*:([^\|\]\}]+)[\|\]\}]', Regexp::IGNORECASE)
+  # A category the page belongs to: [[Category:Name]] or [[Category:Name|sortkey]],
+  # capturing "Name". A link that only shows a category ([[:Category:Name]],
+  # [[:en:Category:Name|...]]) is not one. Templates written in the name stay
+  # in the capture; category_names leaves them out
+  CATEGORY_REGEX = Regexp.new('\[\[\s*(?:' + CATEGORY_NAMESPACES + ')\s*:((?:[^\|\[\]\{\}\n]|\{\{[^\{\}\n]*\}\})+)(?=\||\]\])',
+                              Regexp::IGNORECASE)
+
+  # Names of the categories a text assigns, in order, without the templates
+  # written in a name (such as an empty {{DEFAULTSORT:}})
+  def self.category_names(text)
+    text.scan(CATEGORY_REGEX).filter_map do |(name)|
+      name = name.gsub(/\{\{[^{}]*\}\}/, "").strip
+      name unless name.empty?
+    end
+  end
 
   ESCAPE_NOWIKI_REGEX = Regexp.new('<nowiki>(.*?)<\/nowiki>', Regexp::MULTILINE)
   UNESCAPE_NOWIKI_REGEX = Regexp.new('<nowiki\-(\d+?)>')

@@ -190,6 +190,26 @@ RSpec.describe "Wp2txt Regex Patterns" do
     end
   end
 
+  describe ".category_names" do
+    it "reads the name without the sort key" do
+      expect(Wp2txt.category_names("[[Category:Science|Physics]] [[ Kategorie : Wissenschaft ]]"))
+        .to eq ["Science", "Wissenschaft"]
+    end
+
+    it "does not take a link that only shows a category" do
+      text = "[[:Category:Science]] [[:en:Category:Polish painters|Category:Polish painters{{Fontsize|75%|(en)}}]]"
+      expect(Wp2txt.category_names(text)).to eq []
+    end
+
+    it "does not take a namespace name written outside a link" do
+      expect(Wp2txt.category_names("{{unbulleted list|CT:{{Start date|1979}}}} |Category:Science]]")).to eq []
+    end
+
+    it "leaves out templates written in a name" do
+      expect(Wp2txt.category_names("[[Category:Actors{{DEFAULTSORT:}}]] [[Category:{{PAGENAME}}]]")).to eq ["Actors"]
+    end
+  end
+
   describe "IN_LINK_REGEX" do
     it "matches wikilinks on their own line" do
       expect("[[Article]]").to match(in_link_regex)

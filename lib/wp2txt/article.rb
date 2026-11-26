@@ -118,8 +118,7 @@ module Wp2txt
       @brace_depth = 0
       source.each_line do |line|
         # Collect categories without deduplicating on each line (O(n²) → O(n))
-        matched = line.scan(CATEGORY_REGEX)
-        @categories.concat(matched) if matched && !matched.empty?
+        @categories.concat(Wp2txt.category_names(line))
 
         case mode
         when :mw_ml_template

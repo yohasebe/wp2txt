@@ -772,8 +772,8 @@ module Wp2txt
 
       out[:pages] << [page_id, title, ns, redirect_to, text.length]
 
-      categories = text.scan(CATEGORY_REGEX)
-                       .map { |c| MetadataIndex.normalize_category(c[0]) }
+      categories = Wp2txt.category_names(text)
+                       .map { |c| MetadataIndex.normalize_category(c) }
                        .reject(&:empty?).uniq
       if ns == MetadataIndex::NS_CATEGORY
         child = MetadataIndex.normalize_category(title.sub(/\A[^:]+:/, ""))
