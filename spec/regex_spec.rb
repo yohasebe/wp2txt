@@ -205,8 +205,18 @@ RSpec.describe "Wp2txt Regex Patterns" do
       expect(Wp2txt.category_names("{{unbulleted list|CT:{{Start date|1979}}}} |Category:Science]]")).to eq []
     end
 
-    it "leaves out templates written in a name" do
-      expect(Wp2txt.category_names("[[Category:Actors{{DEFAULTSORT:}}]] [[Category:{{PAGENAME}}]]")).to eq ["Actors"]
+    it "leaves out a template that sets the sort key, and a name holding any other template" do
+      expect(Wp2txt.category_names("[[Category:Actors{{DEFAULTSORT:}}]] [[Category:A{{DEFAULTSORT:{{PAGENAME}}}}]]"))
+        .to eq ["Actors", "A"]
+      expect(Wp2txt.category_names("[[Category:Alpha_{{PAGENAME}}]] [[Category:{{PAGENAME}}]]")).to eq []
+    end
+
+    it "reads {{!}} as the bar before the sort key" do
+      expect(Wp2txt.category_names("[[Category:Before{{!}}After]]")).to eq ["Before"]
+    end
+
+    it "does not take a link broken across lines or not closed" do
+      expect(Wp2txt.category_names("[[\nCategory:Split]] [[Category:\nBeta]] [[Category:Open|sort")).to eq []
     end
   end
 
