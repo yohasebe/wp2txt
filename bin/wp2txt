@@ -831,6 +831,9 @@ class WpApp
     lang, date = Wp2txt::DumpSnapshot.name_info(input_path)
     config[:lang] = opts[:lang] || lang
     config[:dump_date] = Wp2txt::DumpSnapshot.time_of(date)
+    if config[:expand_templates] && config[:dump_date].nil?
+      print_warning("The dump's date is not in the input file's name; templates that count from today (ages) use the day of this run.")
+    end
 
     # Imported page properties ride along in JSON output;
     # loaded here, before any worker is forked, so workers share the table

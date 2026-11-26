@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
 require "time"
+require_relative "template_args"
 
 module Wp2txt
   # Evaluates MediaWiki parser functions
@@ -11,9 +12,12 @@ module Wp2txt
       July August September October November December
     ].freeze
 
-    def initialize(reference_date: nil, preserve_unknown: false)
+    # @param literal_equals [String, nil] put in place of "=" in what a
+    # function shows (see TemplateArgs.literal_equals)
+    def initialize(reference_date: nil, preserve_unknown: false, literal_equals: nil)
       @reference_date = reference_date || Time.now
       @preserve_unknown = preserve_unknown
+      @literal_equals = literal_equals
     end
 
     # Main evaluation method
@@ -66,7 +70,7 @@ module Wp2txt
 
         content = text[(start_idx + 2)...end_idx]
         expanded = evaluate_parser_function(content)
-        result << expanded
+        result << TemplateArgs.literal_equals(expanded, @literal_equals)
 
         pos = end_idx + 2
       end
@@ -106,6 +110,11 @@ module Wp2txt
       function_name = content[1...colon_idx].downcase
       args_str = content[(colon_idx + 1)..]
       args = split_arguments(args_str)
+      # The values compared or computed hold their "=" as written; a branch
+      # chosen keeps its placeholders, as templates in it still read their own
+      # arguments. A case of #switch is split at its own "=" first
+      operands = OPERANDS.fetch(function_name, args.size)
+      args = args.each_with_index.map { |arg, i| i < operands ? plain(arg) : arg }
 
       case function_name
       when "if"
@@ -149,6 +158,15 @@ module Wp2txt
       else
         @preserve_unknown ? "{{##{content}}}" : ""
       end
+    end
+
+    # How many leading arguments a function compares or computes, for those
+    # that return one of the others as it is (all of them, for the rest)
+    OPERANDS = { "if" => 1, "ifeq" => 2, "ifexpr" => 1, "iferror" => 0, "switch" => 0 }.freeze
+
+    # Text with each "=" held as a placeholder given back as written
+    def plain(text)
+      @literal_equals ? text.tr(@literal_equals, "=") : text
     end
 
     def split_arguments(str)
@@ -218,7 +236,7 @@ module Wp2txt
     def evaluate_switch(args)
       return "" if args.empty?
 
-      value = args[0]&.strip || ""
+      value = plain(args[0].to_s).strip
       cases = args[1..]
       default = ""
       pending_cases = []
@@ -226,7 +244,7 @@ module Wp2txt
       cases.each do |case_arg|
         if case_arg.include?("=")
           key, result = case_arg.split("=", 2)
-          key = key.strip
+          key = plain(key).strip
 
           if key == "#default"
             default = result
@@ -236,7 +254,7 @@ module Wp2txt
           pending_cases.clear
         else
           # Fall-through case
-          trimmed = case_arg.strip
+          trimmed = plain(case_arg).strip
           if trimmed == value
             pending_cases << trimmed
           else

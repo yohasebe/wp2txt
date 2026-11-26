@@ -31,7 +31,7 @@ wp2txt.gemspec
 bin/wp2txt{,-mcp}
 lib/wp2txt.rb
 lib/wp2txt/*.rb
-lib/wp2txt/data/{html_entities,language_metadata,language_tiers,mediawiki_aliases,template_aliases,wikipedia_entities}.json
+lib/wp2txt/data/{html_entities,language_metadata,language_tiers,mediawiki_aliases,template_aliases,template_patterns,wikipedia_entities}.json
 
 # --- Documentation ----------------------------------------------------------
 docs/INDEXES.md

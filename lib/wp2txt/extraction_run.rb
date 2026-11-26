@@ -6,6 +6,7 @@ require "securerandom"
 require "time"
 require_relative "version"
 require_relative "constants"
+require_relative "template_patterns"
 
 module Wp2txt
   # One run of a targeted extraction (--articles, --from-category): the result
@@ -183,6 +184,8 @@ module Wp2txt
       {
         "run_id" => @run_id,
         "wp2txt_version" => Wp2txt::VERSION,
+        # The rules of rendering come with the version; the learned patterns with their data
+        "template_patterns" => TemplatePatterns.digest,
         "started_at" => @started_at.iso8601,
         "finished_at" => Time.now.utc.iso8601,
         "exit_code" => exit_code,

@@ -8,6 +8,9 @@
   "remove_templates": [
     "sfn", "efn", "refn", "reflist", "refbegin", "refend", "notelist",
     "r", "rp", "harvnb", "harv", "harvtxt", "sfnp",
+    "ref+", "sfnm", "sfnmp", "sfnref", "harvnp", "harvp", "harvc", "harvs",
+    "harvcol", "harvcolnb", "harvcoltxt", "harvard citation",
+    "harvard citation no brackets", "harvard citation text",
     "main", "see also", "further", "details", "about",
     "redirect", "distinguish", "other uses", "other people",
     "for", "for other", "for more",

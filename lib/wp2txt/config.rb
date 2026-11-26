@@ -131,7 +131,7 @@ module Wp2txt
         # Location: ~/.wp2txt/config.yml
 
         cache:
-          # Number of days before dump files are considered stale (1-365)
+          # Days between checks for a newer dump version (1-365)
           dump_expiry_days: #{@dump_expiry_days}
 
           # Cache directory for downloaded dumps

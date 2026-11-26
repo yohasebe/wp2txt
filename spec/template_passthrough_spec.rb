@@ -33,8 +33,23 @@ RSpec.describe "templates rendered by the cleaning stage" do
     expect(summary_of(source)).to include("ナラム・シン。画像は戦勝記念碑。")
   end
 
-  it "still removes templates nothing downstream knows" do
-    expect(summary_of("前{{Otheruses|x|y}}後")).to eq("前後")
+  it "removes templates that show nothing inside a sentence" do
+    expect(summary_of("前{{Reflist}}{{Efn|注}}後")).to eq("前後")
+    expect(summary_of("前{{Harvnp|Collins|1999|pp=376}}{{Sfnm|1a1=Smith|1y=2001}}{{ref+|Сноска}}後")).to eq("前後")
+  end
+
+  it "keeps the first argument of a template it does not know, as the text it was given to show" do
+    expect(summary_of("前{{Unknown template|x|y}}後")).to eq("前x後")
+    expect(summary_of("前{{Unknown template|de|x}}後")).to eq("前x後")
+    expect(summary_of("前{{Unknown template|red|blue}}後")).to eq("前red後")
+    expect(summary_of("前{{Unknown template|simple|words}}後")).to eq("前words後")
+    expect(summary_of("前{{Unknown template|mode=a}}後")).to eq("前後")
+    expect(summary_of("前{{Unknown template|3=x}}後")).to eq("前x後")
+    expect(summary_of("前{{Unknown template|in}}後")).to eq("前in後")
+  end
+
+  it "does not read an equals sign shown by an inner template as naming an argument" do
+    expect(summary_of("前{{Unknown template|{{lang|en|a=b}}}}後")).to eq("前a=b後")
   end
 
   it "adds no empty brackets for an empty reading" do

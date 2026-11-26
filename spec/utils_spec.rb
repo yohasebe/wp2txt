@@ -352,6 +352,12 @@ RSpec.describe "Wp2txt Utils" do
       expect(b2).to eq "http://yohasebe.com"
       expect(c2).to eq "* Turkish: {{t+|tr|köken bilimi}}]], {{t+|tr|etimoloji}}"
     end
+
+    it "keeps a bracket that does not open with a URL as written" do
+      expect(process_external_links("Ким Уэстон[англ.] said [sic] it")).to eq "Ким Уэстон[англ.] said [sic] it"
+      expect(process_external_links("[//example.org Site] and [mailto:a@example.org mail]")).to eq "Site and mail"
+      expect(process_external_links("[wikipedia://en/Example entry]")).to eq "entry"
+    end
   end
 
   describe "correct_inline_template" do
@@ -366,7 +372,7 @@ RSpec.describe "Wp2txt Utils" do
       expect(correct_inline_template(str_before2)).to eq str_after2
 
       str_before3 = "{{a|b=c|d=f}}"
-      str_after3  = "c"
+      str_after3  = ""
       expect(correct_inline_template(str_before3)).to eq str_after3
 
       str_before4 = "{{a|b|{{c|d|e}}}}"

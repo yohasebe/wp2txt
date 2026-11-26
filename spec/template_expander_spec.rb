@@ -9,6 +9,17 @@ RSpec.describe Wp2txt::TemplateExpander do
   let(:expander_with_date) { described_class.new(reference_date: reference_date) }
 
   describe "date templates" do
+    it "keeps a date written in words as written" do
+      expect(expander.expand("{{date|5|mars|1986}}")).to eq("5 mars 1986")
+      expect(expander.expand("{{birth date|5 octobre 1979}}")).to eq("5 octobre 1979")
+      expect(expander_with_date.expand("{{birth date and age|1990|May|15}}")).to eq("1990 May 15")
+      expect(expander_with_date.expand("{{death date and age|2020|May|3|2000|May|4}}")).to eq("2020 May 3")
+    end
+
+    it "shows an equals sign in what the cleaning stage renders as the character itself" do
+      expect(expander.expand("{{ruby|a=b|c}}")).to eq("a=b（c）")
+    end
+
     describe "{{birth date}}" do
       it "expands {{birth date|1990|5|15}} to formatted date" do
         expect(expander.expand("{{birth date|1990|5|15}}")).to eq("May 15, 1990")

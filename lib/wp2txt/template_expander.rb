@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
 require_relative "template_args"
+require_relative "template_patterns"
 
 module Wp2txt
   # Expands common MediaWiki templates to their text representation
@@ -54,10 +55,14 @@ module Wp2txt
     # @param reference_date [Time, nil] "now" for templates that count from
     #   today (ages): the dump's date, so a dump always gives the same text
     # @param lang [String, nil] the wiki's language code
-    def initialize(reference_date: nil, preserve_unknown: false, lang: nil)
+    # @param literal_equals [String, nil] put in place of "=" in what a
+    #   template shows, so that a template around it does not take it for
+    #   the start of an argument's value (changed back by the caller)
+    def initialize(reference_date: nil, preserve_unknown: false, lang: nil, literal_equals: nil)
       @reference_date = reference_date || Time.now
       @preserve_unknown = preserve_unknown
       @lang = lang&.to_s
+      @literal_equals = literal_equals
     end
 
     # Main expansion method
@@ -111,6 +116,8 @@ module Wp2txt
 
         template_content = text[(start_idx + 2)...end_idx]
         expanded = expand_single_template(template_content)
+        # A template left for later stages keeps its own syntax
+        expanded = TemplateArgs.literal_equals(expanded, @literal_equals) unless expanded == "{{#{template_content}}}"
         result << expanded
 
         pos = end_idx + 2
@@ -148,13 +155,31 @@ module Wp2txt
       @rendered_by_cleaner.include?(template_name.tr("_", " "))
     end
 
+    def removed_by_rule?(content)
+      Wp2txt::CITATION_TEMPLATE_REGEX.match?(content) || Wp2txt::REMOVE_TEMPLATES_REGEX.match?(content)
+    end
+
     def text_renderer
       @text_renderer ||= Object.new.extend(Wp2txt)
     end
 
     def expand_single_template(content)
       parts = split_template_parts(content)
-      return "" if parts.empty?
+      return "" if parts[0].strip.empty?
+
+      # The edition's own way of showing the template, where it is known;
+      # citations and templates removed by rule stay removed. Templates in
+      # the arguments are expanded first, once the arguments are split, as
+      # the pattern may depend on their values (a language code)
+      if @lang && (definition = TemplatePatterns.lookup(@lang, parts[0])) && !removed_by_rule?(content)
+        args = parts[1..].map { |part| part.include?("{{") ? expand(part) : part }
+        text = TemplatePatterns.render(definition, TemplateArgs.parse(args))
+        return text if text
+
+        # The arguments as expanded, for the rules below and for the cleaner
+        parts = [parts[0], *args]
+        content = parts.join("|")
+      end
 
       template_name = parts[0].strip.downcase
       params = parse_template_params(parts[1..])
@@ -249,35 +274,44 @@ module Wp2txt
           # text). Deleting them dropped those words; leaving the raw template
           # for later confused links that contain it (an image caption with a
           # "|" inside). Render them now, with the cleaner's own rules.
-          text_renderer.correct_inline_template("{{#{expand(content)}}}")
+          text_renderer.correct_inline_template("{{#{expand(content)}}}").tr(Wp2txt::LITERAL_EQUALS, @literal_equals || "=")
         else
           @preserve_unknown ? "{{#{content}}}" : ""
         end
       end
     end
 
+    # The name and the arguments, split at pipes outside {{...}} and [[...]];
+    # an empty last argument ({{x|a|}}) is an argument given
     def split_template_parts(content)
       parts = []
       current = +""
       depth = 0
+      i = 0
 
-      content.each_char do |c|
-        if c == "{" || c == "["
+      while i < content.length
+        pair = content[i, 2]
+        if pair == "{{" || pair == "[["
           depth += 1
-          current << c
-        elsif c == "}" || c == "]"
+          current << pair
+          i += 2
+        elsif pair == "}}" || pair == "]]"
           depth -= 1
-          current << c
-        elsif c == "|" && depth == 0
-          parts << current
-          current = +""
+          current << pair
+          i += 2
         else
-          current << c
+          c = content[i]
+          if c == "|" && depth <= 0
+            parts << current
+            current = +""
+          else
+            current << c
+          end
+          i += 1
         end
       end
 
-      parts << current unless current.empty?
-      parts
+      parts << current
     end
 
     def parse_template_params(parts)
@@ -289,6 +323,7 @@ module Wp2txt
     def format_date(params, style: :mdy)
       pos = params[:positional]
       return "" if pos.empty?
+      return written_date(pos) if written_date(pos)
 
       year = pos[0].to_i
       month = pos[1]&.to_i
@@ -314,9 +349,18 @@ module Wp2txt
       end
     end
 
+    # A date written other than in numbers (a month name, the whole date in one
+    # argument) is kept as written, as its parts cannot be read as numbers
+    # @return [String, nil] nil when the date is in numbers
+    def written_date(pos)
+      parts = pos.first(3).map { |v| v.to_s.strip }.reject(&:empty?)
+      parts.join(" ") unless parts.all? { |v| v.match?(/\A\d+\z/) }
+    end
+
     def format_simple_date(params)
       pos = params[:positional]
       return "" if pos.empty?
+      return written_date(pos) if written_date(pos)
 
       year = pos[0].to_i
       month = pos[1]&.to_i
@@ -328,6 +372,7 @@ module Wp2txt
     def format_date_with_age(params, style: :mdy, age_label: "age")
       pos = params[:positional]
       return "" if pos.empty?
+      return written_date(pos) if written_date(pos)
 
       year = pos[0].to_i
       month = pos[1]&.to_i || 1
@@ -343,6 +388,7 @@ module Wp2txt
 
     def format_death_date_with_age(params)
       pos = params[:positional]
+      return written_date(pos) if written_date(pos)
       return "" if pos.length < 6
 
       death_year = pos[0].to_i
