@@ -555,7 +555,9 @@ module Wp2txt
 
       show_category_preview(fetcher.preview_of(listing))
       if listing.articles.empty? && listing.complete
-        return EXIT_SUCCESS if opts[:dry_run] || !confirm_category_extraction(opts)
+        return EXIT_SUCCESS if opts[:dry_run]
+        refused = category_refusal(opts)
+        return refused if refused
 
         return finish_empty_listing(opts, category, listing)
       end
@@ -574,7 +576,8 @@ module Wp2txt
         print_info_message("Dry run mode - no articles will be extracted.")
         return EXIT_SUCCESS
       end
-      return EXIT_SUCCESS unless confirm_category_extraction(opts)
+      refused = category_refusal(opts)
+      return refused if refused
 
       # Step 2: Download index
       print_header("Downloading index", step: 2, total_steps: total_steps)
@@ -641,19 +644,19 @@ module Wp2txt
       puts
     end
 
-    # @return [Boolean] whether to go on
-    def confirm_category_extraction(opts)
-      return true if opts[:yes]
+    # @return [Integer, nil] the exit code when the extraction does not go on
+    def category_refusal(opts)
+      return nil if opts[:yes]
 
       unless $stdin.tty?
         print_error("Interactive confirmation required.")
         puts pastel.red("  Use --yes to skip confirmation when running non-interactively.")
-        return false
+        return EXIT_ERROR
       end
-      return true if confirm?("Proceed with extraction?")
+      return nil if confirm?("Proceed with extraction?")
 
       puts "Extraction cancelled."
-      false
+      EXIT_SUCCESS
     end
 
     # What the manifest records about a category listing

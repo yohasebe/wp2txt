@@ -444,6 +444,26 @@ RSpec.describe Wp2txt::ExtractionRun do
       expect(Dir.children(out).sort.to_h { |name| [name, File.read(File.join(out, name))] }).to eq(before)
     end
 
+    it "exits with 1 and writes nothing when a category run needs a confirmation it cannot ask for" do
+      run_cli("Film A")
+      before = Dir.children(out).sort.to_h { |name| [name, File.read(File.join(out, name))] }
+      empty = Wp2txt::CategoryFetcher::Listing.new(articles: {}, categories: [{ name: "Empty", article_count: 0 }],
+                                                   complete: true)
+      fetcher = instance_double(Wp2txt::CategoryFetcher, fetch_listing: empty,
+                                                         preview_of: { category: "Empty", depth: 0, subcategories: [],
+                                                                       total_subcategories: 0, total_articles: 0 })
+      allow(Wp2txt::CategoryFetcher).to receive(:new).and_return(fetcher)
+      allow(app).to receive(:create_spinner).and_return(double(auto_spin: nil, success: nil, error: nil))
+      allow($stdin).to receive(:tty?).and_return(false)
+      code = nil
+      expect do
+        code = app.extract_category_articles(lang: "ja", from_category: "Empty", depth: 0, output_dir: out,
+                                             format: "text", file_size: 0, cache_dir: @dir)
+      end.to output(/--yes/).to_stdout.and output(/confirmation/).to_stderr
+      expect(code).to eq(1)
+      expect(Dir.children(out).sort.to_h { |name| [name, File.read(File.join(out, name))] }).to eq(before)
+    end
+
     def incomplete_fetcher(&during)
       partial = Wp2txt::CategoryFetcher::Listing.new(articles: { "Film A" => 1 }, categories: [], complete: false,
                                                      error: "Partial: 503")
