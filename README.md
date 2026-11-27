@@ -488,6 +488,10 @@ Turbo mode (default) splits bz2 into XML chunks first, then processes in paralle
 
 See [CHANGELOG.md](CHANGELOG.md) for detailed release notes.
 
+**v2.5.0 (November 2026)**: Targeted extraction fetches only the needed parts of the dump and reports every requested title (manifest, exit codes), verified dump versions, complete category listings, templates rendered as each Wikipedia shows them.
+
+**v2.4.0 (October 2026)**: Lead terms in JSON output, incoming link counts, Wikidata IDs and disambiguation marks from page_props, Japanese readings and 仮リンク kept.
+
 **v2.3.0 (July 2026)**: Interlanguage links import, cross-language SQL (multi-dump ATTACH), explicit-title extraction, SQL results to file with reproducibility sidecars, GHCR image publishing.
 
 **v2.2.0 (July 2026)**: Offline metadata index, FTS5 full-text search, MCP server, query_sql escape hatch, extraction jobs.
